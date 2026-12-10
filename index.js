@@ -35,7 +35,7 @@ export const inject = ['llm', 'webServer']
 const ROUTE_PREFIX = '/dsh-remote-model/api'
 const PROVIDER_PREFIX = 'remote-'
 const USER_AGENT = 'dsh-remote-model/0.1.0'
-const BUILD = '0.1.0+33'
+const BUILD = '0.1.0+34'
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 
 // Thinking level picker → budget_tokens. The wire protocol (vLLM's Anthropic
@@ -362,6 +362,21 @@ function modelDisplayName(server, modelId) {
   return port === '' ? head : head + '-' + port
 }
 
+/**
+ * Uniform server display name, derived from the first configured model id and
+ * the endpoint host/port (模型ID-服务器IP-远端模型端口). Users cannot set it by
+ * hand; the same rule is mirrored client-side for optimistic rendering, and the
+ * Host half is authoritative for the provider picker and status lists.
+ */
+function serverName(server) {
+  const modelId = server.models.map(model => model.id).find(id => typeof id === 'string' && id !== '') ?? ''
+  if (modelId !== '') return modelDisplayName(server, modelId)
+  const { host, port } = endpointHostPort(server)
+  const name = host + (port === '' ? '' : ':' + port)
+  return name !== '' ? name : (server.label || server.id)
+}
+
+
 
 /* ---------------------------------------------------------------- tunnels */
 
@@ -418,10 +433,10 @@ function saveWarnings(servers) {
   const labels = new Map()
   for (const server of servers) {
     if (server.enabled === false) continue
-    const label = server.label || server.id
-    const sharing = labels.get(server.label) ?? []
+    const label = serverName(server)
+    const sharing = labels.get(label) ?? []
     sharing.push(server.id)
-    labels.set(server.label, sharing)
+    labels.set(label, sharing)
     const entry = healthView(server.id)
     const mismatch = mismatchOf(server, entry.models)
     if (mismatch !== null && mismatch.missing.length > 0) {
@@ -704,7 +719,7 @@ function recordHistory(server, models) {
   const index = history.findIndex(entry => entry.key === key)
   const entry = index >= 0 ? history.splice(index, 1)[0] : { key, firstOkAt: now, okCount: 0, models: [] }
   entry.serverId = server.id
-  entry.label = server.label || server.id
+  entry.label = serverName(server)
   entry.connection = server.connection
   entry.sshHost = server.sshHost ?? ''
   entry.sshPort = server.sshPort ?? 22
@@ -771,7 +786,7 @@ function scheduleReconnect(server) {
 async function openTunnel(server) {
   const password = await getPassword(server.id)
   if (password === '') {
-    throw new Error('服务器「' + server.label + '」还没有保存 SSH 密码，请在上方设置页填写并保存')
+    throw new Error('服务器「' + serverName(server) + '」还没有保存 SSH 密码，请在上方设置页填写并保存')
   }
   const client = new Client()
   await new Promise((resolve, reject) => {
@@ -861,7 +876,7 @@ async function ensureTunnel(server) {
 async function baseURLOf(server) {
   if (server.connection === 'direct') {
     if (!/^https?:\/\//i.test(server.remoteBaseURL)) {
-      throw new Error('服务器「' + server.label + '」的 Base URL 无效')
+      throw new Error('服务器「' + serverName(server) + '」的 Base URL 无效')
     }
     return server.remoteBaseURL.replace(/\/+$/, '')
   }
@@ -1018,14 +1033,14 @@ function describeCallError(server, options, error, baseURL) {
       ? options.model
       : (server.models[0]?.id ?? '')
     const served = healthView(server.id).models
-    return new Error('模型名不匹配：请求的「' + wanted + '」在「' + server.label + '」端点不存在'
+    return new Error('模型名不匹配：请求的「' + wanted + '」在「' + serverName(server) + '」端点不存在'
       + (served.length > 0 ? '，远端实际提供：' + served.join(', ') : '')
       + '（' + baseURL + '）。请把该服务器的模型 ID 改成远端 /v1/models 里的名字，状态页有「同步模型名」。')
   }
   const hint = server.connection === 'ssh'
     ? '。请检查服务器上模型服务是否在跑、端口是否正确、SSH 密码是否有效。'
     : '。请检查 Base URL 与 API Key。'
-  return new Error('连不上「' + server.label + '」的模型端点 ' + endpointOf(server, baseURL) + '：' + detail + hint)
+  return new Error('连不上「' + serverName(server) + '」的模型端点 ' + endpointOf(server, baseURL) + '：' + detail + hint)
 }
 
 async function openStream(server, baseURL, options) {
@@ -1224,7 +1239,7 @@ function createAdapter(serverId) {
   return {
     providerInfo(provider) {
       const server = current()
-      return { id: provider, name: server?.label ?? provider }
+      return { id: provider, name: server === undefined ? provider : serverName(server) }
     },
     providerRetryPolicy() { return undefined },
     imageRequestPricing() { return undefined },
@@ -1626,6 +1641,8 @@ async function handle(req, res) {
       const incoming = raw.map(normalizeServer)
       const errors = validateServers(incoming)
       if (errors.length > 0) return sendJson(res, 400, { ok: false, errors })
+      // Display names are derived, never hand-set: 模型ID-服务器IP-远端模型端口.
+      for (const server of incoming) server.label = serverName(server)
       const before = new Map(store.servers.map(server => [server.id, server]))
       for (const server of incoming) {
         const previous = before.get(server.id)
@@ -1672,7 +1689,7 @@ async function handle(req, res) {
       if (entry.state !== 'online' || entry.models.length === 0) {
         return sendJson(res, 409, {
           ok: false,
-          error: '「' + (server.label || server.id) + '」还没探测成功，无法知道远端真实的模型名。先点「测试连接/重连」。',
+          error: '「' + serverName(server) + '」还没探测成功，无法知道远端真实的模型名。先点「测试连接/重连」。',
         })
       }
       const plan = planModelSync(server, entry.models, entry.meta)

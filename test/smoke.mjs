@@ -183,12 +183,12 @@ assert.equal(renamed.body.server.models[0].name, 'Fake')
 state = (await api('/state')).body
 assert.equal(state.servers[0].label, 'Fake lab (short)', 'renamed label in /state')
 assert.equal(state.servers[0].models[0].name, 'Fake')
-// The registry snapshots providerInfo() at registration: the rename must ask
-// the LLM registry to re-read it, otherwise the chat model selector keeps the
-// old provider group name.
+// /rename now only stores the legacy label; the provider group name is always
+// derived from the first model id plus host/port. The registry still re-reads
+// providerInfo() because the stored label changed.
 assert.equal(adapterReplacements.length, renameReplacementsBefore + 1, 'rename replaces the provider route')
 assert.deepEqual(adapterReplacements.at(-1).ids, ['remote-fake'])
-assert.deepEqual(adapterReplacements.at(-1).info, [{ id: 'remote-fake', name: 'Fake lab (short)' }])
+assert.deepEqual(adapterReplacements.at(-1).info, [{ id: 'remote-fake', name: 'fake-model-127.0.0.1-' + modelPort }])
 const renameEvents = emittedEvents.slice(renameEventsBefore)
 assert.ok(renameEvents.some(entry => entry.event === 'llm/models-updated'
   && entry.args[0] === 'remote-fake'), 'llm/models-updated must be emitted: ' + JSON.stringify(renameEvents))
@@ -211,7 +211,11 @@ const formSaved = await api('/servers', {
 })
 assert.equal(formSaved.status, 200, JSON.stringify(formSaved.body))
 assert.equal(adapterReplacements.length, formRefreshBefore + 1, 'form save refreshes changed display names')
-assert.equal(adapterReplacements.at(-1).info[0].name, 'Fake lab (form)')
+assert.equal(adapterReplacements.at(-1).info[0].name, 'fake-model-127.0.0.1-' + modelPort)
+// Display names are derived server-side: a hand-set label in the payload is
+// replaced by 模型ID-服务器IP-远端模型端口 on save.
+const derivedState = (await api('/state')).body
+assert.equal(derivedState.servers[0].label, 'fake-model-127.0.0.1-' + modelPort, 'server display name is derived, not hand-set')
 
 // Restore the original display names: later assertions (providerInfo) use them.
 const restored = await api('/rename', {
@@ -272,7 +276,7 @@ assert.deepEqual(models, [{ provider: 'remote-fake', id: 'fake-model', name: 'fa
 const resolved = await adapter.resolveModel('remote-fake', 'fake-model')
 assert.equal(resolved.context.contextWindow, 65536)
 assert.equal(resolved.defaultMaxTokens, 4096)
-assert.deepEqual(adapter.providerInfo('remote-fake'), { id: 'remote-fake', name: 'Fake lab' })
+assert.deepEqual(adapter.providerInfo('remote-fake'), { id: 'remote-fake', name: 'fake-model-127.0.0.1-' + modelPort })
 
 const events = []
 for await (const event of adapter.stream({

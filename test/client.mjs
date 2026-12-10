@@ -418,7 +418,7 @@ await check('status tab is the default and stays read-only', () => {
   const text = pageText()
   assert(text.includes('远程模型服务器'), 'title missing: ' + text.slice(0, 200))
   assert(text.includes('状态') && text.includes('已有模型') && text.includes('新增模型'), 'tab labels missing: ' + text.slice(0, 200))
-  assert(text.includes('演示服务器'), 'status card missing')
+  assert(text.includes('fake-model-127.0.0.1-18111'), 'status card missing: ' + text.slice(0, 300))
   assert(text.includes('只读视图'), 'read-only hint missing')
   assert(!text.includes('保存全部'), 'status page must not expose the old save-all button')
   assert(!collectValues(tree).includes('fake-model'), 'status page must not render editable inputs')
@@ -443,7 +443,7 @@ await check('existing tab lists saved servers with connect buttons', async () =>
   await openPage('已有模型')
   const text = pageText()
   assert(text.includes('已保存的服务器'), 'saved title missing: ' + text.slice(0, 300))
-  assert(text.includes('演示服务器') && text.includes('实验室 4090'), 'saved rows missing: ' + text.slice(0, 400))
+  assert(text.includes('fake-model-127.0.0.1-18111') && text.includes('qwen38-192.168.182.124-8001'), 'saved rows missing: ' + text.slice(0, 400))
   const connectButtons = collectExactClickables(tree, '连接')
   assert(connectButtons.length === 2, 'expected 2 connect buttons, got ' + connectButtons.length)
   assert(text.includes('历史连接'), 'history title missing')
@@ -465,67 +465,12 @@ function collectInputsByValue(node, value, out = []) {
   return out
 }
 
-await check('rename opens a dialog with the current server name only', async () => {
-  const renameButtons = collectExactClickables(tree, '重命名')
-  assert(renameButtons.length === 2, 'expected 2 rename buttons, got ' + renameButtons.length)
-  await renameButtons[1].props.onClick()
-  await flush()
-  tree = await mount(React.createElement(Section, {}))
+await check('saved servers expose no rename controls (display names are derived)', () => {
+  assert(collectExactClickables(tree, '重命名').length === 0, 'rename buttons must be gone')
+  assert(collectInputsByValue(tree, '实验室 4090').length === 0, 'server label inputs must be gone')
   const text = pageText()
-  assert(text.includes('重命名服务器'), 'rename dialog title missing: ' + text.slice(-500))
-  assert(text.includes('服务器显示名称'), 'server display-name field missing')
-  assert(!text.includes('模型「qwen38」显示名称'), 'model display-name fields must be gone: ' + text.slice(-500))
-  assert(!text.includes('模型「qwen4」显示名称'), 'second model field must be gone')
-  const values = collectValues(tree)
-  assert(values.includes('实验室 4090'), 'server label draft missing: ' + values.join('|'))
-})
-
-await check('rename cancel closes the dialog without posting', async () => {
-  const cancelButton = findExactClickable(tree, '取消')
-  assert(cancelButton, 'no 取消 button in the rename dialog')
-  requests.length = 0
-  await cancelButton.props.onClick()
-  await flush()
-  tree = await mount(React.createElement(Section, {}))
-  assert(!pageText().includes('重命名服务器'), 'dialog still visible after 取消')
-  assert(!requests.some(request => request.url.endsWith('/rename')), '取消 must not POST /rename')
-})
-
-await check('rename validates an empty display name', async () => {
-  const renameButtons = collectExactClickables(tree, '重命名')
-  await renameButtons[1].props.onClick()
-  await flush()
-  tree = await mount(React.createElement(Section, {}))
-  const input = collectInputsByValue(tree, '实验室 4090')[0]
-  assert(input, 'server label input missing')
-  input.props.onChange({ target: { value: '   ' } })
-  await flush()
-  tree = await mount(React.createElement(Section, {}))
-  requests.length = 0
-  await findExactClickable(tree, '保存重命名').props.onClick()
-  await flush()
-  tree = await mount(React.createElement(Section, {}))
-  assert(!requests.some(request => request.url.endsWith('/rename')), 'empty name must not POST /rename')
-  assert(pageText().includes('显示名称不能为空'), 'empty-name error missing: ' + pageText().slice(-500))
-})
-
-await check('rename saves the server label through POST /rename and reports success', async () => {
-  const labelInput = collectInputsByValue(tree, '   ')[0]
-  assert(labelInput, 'draft label input missing after the validation error')
-  labelInput.props.onChange({ target: { value: '124 · Qwen3.8-27B (GGUF)' } })
-  await flush()
-  tree = await mount(React.createElement(Section, {}))
-  requests.length = 0
-  await findExactClickable(tree, '保存重命名').props.onClick()
-  await flush()
-  const posted = requests.find(request => request.url.endsWith('/rename') && request.method === 'POST')
-  assert(posted, 'no POST /rename; requests: ' + requests.map(request => request.method + ' ' + request.url).join(', '))
-  assert(posted.body.id === 'lab124', 'rename target id is ' + posted.body.id)
-  assert(posted.body.label === '124 · Qwen3.8-27B (GGUF)', 'rename label is ' + posted.body.label)
-  assert(posted.body.models === undefined, 'model display names must not be posted: ' + JSON.stringify(posted.body))
-  tree = await mount(React.createElement(Section, {}))
-  assert(!pageText().includes('重命名服务器'), 'dialog still visible after a successful save')
-  assert(pageText().includes('已重命名为「124 · Qwen3.8-27B (GGUF)」'), 'success notice missing: ' + pageText().slice(-400))
+  assert(text.includes('fake-model-127.0.0.1-18111'), 'derived name missing from saved rows: ' + text.slice(0, 400))
+  assert(text.includes('qwen38-192.168.182.124-8001'), 'second derived name missing: ' + text.slice(0, 400))
 })
 
 await check('ssh connect opens the tunnel then probes the server', async () => {
@@ -612,7 +557,7 @@ await check('sidebar tab renders the live status list', async () => {
   assert(tabTree, 'tab render returned nothing')
   const text = collectText(tabTree).join(' ')
   assert(text.includes('远程模型'), 'tab title missing: ' + text.slice(0, 200))
-  assert(text.includes('演示服务器'), 'tab server label missing: ' + text.slice(0, 300))
+  assert(text.includes('fake-model-127.0.0.1-18111:'), 'tab server label missing: ' + text.slice(0, 300))
   assert(text.includes('端点'), 'tab endpoint badge missing: ' + text.slice(0, 300))
   assert(text.includes('隧道'), 'tab tunnel badge missing: ' + text.slice(0, 300))
   assert((text.match(/模型数：1/g) || []).length === 1, 'demo should list 1 model: ' + text.slice(0, 300))
@@ -636,13 +581,14 @@ await check('sidebar tab renders the live status list', async () => {
   const modelSpan = findTitled(tabTree, 'qwen38')
   assert(modelSpan && modelSpan.props.title === 'qwen38', 'model title must be just the model id: ' + JSON.stringify(modelSpan?.props?.title))
   assert(!findTitled(tabTree, '手动配置') && !findTitled(tabTree, 'dsh-context'), 'speed tooltips must be gone')
-  assert(text.includes('演示服务器:') && text.includes('实验室 4090:'), 'server name should end with a colon: ' + text.slice(0, 300))
-  assert(text.includes('实验室 4090: ywwu@192.168.182.124'), 'name and identity must be separated by exactly one space: ' + text.slice(0, 300))
+  assert(text.includes('fake-model-127.0.0.1-18111:') && text.includes('qwen38-192.168.182.124-8001:'), 'server name should end with a colon: ' + text.slice(0, 300))
+  assert(text.includes('qwen38-192.168.182.124-8001: ywwu@192.168.182.124'), 'name and identity must be separated by exactly one space: ' + text.slice(0, 300))
   assert(!text.includes('隧道已通') && !text.includes('模型可调用'), 'sidebar must stay compact: ' + text.slice(0, 300))
   const identityNode = findByText(tabTree, 'ywwu@192.168.182.124')
   assert(identityNode && identityNode.props?.style?.fontWeight === 600 && identityNode.props?.style?.fontSize === 14,
     'identity chip should use the same font as the server name: ' + JSON.stringify(identityNode?.props?.style))
-  const modelNameNode = findByText(tabTree, 'qwen38-192.168.182.124-8001')
+  // The server title also contains the derived name; match the model row by its meta text.
+  const modelNameNode = findByText(tabTree, 'qwen38-192.168.182.124-8001 上下文：254K')
   assert(modelNameNode?.props?.style?.fontWeight === 600 && modelNameNode?.props?.style?.marginLeft === '2ch',
     'model name should use the badge font and a 2ch indent: ' + JSON.stringify(modelNameNode?.props?.style))
 })

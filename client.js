@@ -48,7 +48,7 @@ window.__ModuleLoader__.load({
         modelSyncUpToDate: '模型名已与远端一致，无需同步',
         modelSyncFailed: '同步失败：{{message}}',
         mismatchLine: '模型 ID 与远端不一致：配置 {{configured}}，远端实际提供 {{served}}',
-        mismatchHint: '「同步模型名」按远端 /v1/models 改写模型 ID（显示名称保留），并用端点报告的 max_model_len 修正上下文长度。',
+        mismatchHint: '「同步模型名」按远端 /v1/models 改写模型 ID（显示名称随模型 ID 自动更新），并用端点报告的 max_model_len 修正上下文长度。',
         modelAliased: '旧会话里残留的模型名会自动映射到唯一模型，但仍建议同步一次。',
         unsaved: '有未保存的修改',
         test: '测试连接',
@@ -555,6 +555,14 @@ window.__ModuleLoader__.load({
       return port === '' ? head : head + '-' + port
     }
 
+    /** Uniform server display name, derived like model names: 模型ID-服务器IP-端口. */
+    function serverDisplayName(server) {
+      const models = Array.isArray(server.models) ? server.models : []
+      const modelId = models.map(model => model.id).find(id => typeof id === 'string' && id !== '') ?? ''
+      if (modelId !== '') return modelDisplayName(server, modelId)
+      return server.label || server.id
+    }
+
     /** Format a context window (in tokens) as a compact K/M string, e.g. 260096 -> '254K'. */
     function contextKText(tokens) {
       const n = Number(tokens)
@@ -844,7 +852,7 @@ window.__ModuleLoader__.load({
       const status = tunnel?.status ?? 'idle'
       return h('section', { style: styles.card },
         h('div', { style: styles.cardHead },
-          h('h3', { style: styles.cardTitle }, server.label || server.id),
+          h('h3', { style: styles.cardTitle }, serverDisplayName(server)),
           serverIdentity(server) !== ''
             ? h('span', {
                 style: { ...styles.chip, fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace' },
@@ -944,8 +952,6 @@ window.__ModuleLoader__.load({
         h('p', { style: { ...styles.hint, margin: '0 0 10px' } }, t('newPageHint')),
 
         h('div', { style: styles.grid },
-          h(Field, { label: t('labelLabel') },
-            h(TextInput, { value: draft.label, placeholder: '实验室 4090', onChange: value => patch('label', value) })),
           h(Field, { label: t('connectionLabel') },
             h('select', {
               style: styles.select,
@@ -1052,9 +1058,6 @@ window.__ModuleLoader__.load({
       const [historyBusy, setHistoryBusy] = React.useState('')
       const [error, setError] = React.useState('')
       const [message, setMessage] = React.useState('')
-      // Rename dialog draft: { id, label, models: [{ id, name }] } | null.
-      const [renaming, setRenaming] = React.useState(null)
-      const [renameBusy, setRenameBusy] = React.useState(false)
 
       const refresh = React.useCallback(async () => {
         try {
@@ -1129,10 +1132,10 @@ window.__ModuleLoader__.load({
             setTunnels(current => ({ ...current, [server.id]: tunnel.tunnel }))
           }
           await request('/probe', { method: 'POST', body: JSON.stringify({ id: server.id }) })
-          notify('ok', t('connectOk', { label: server.label || server.id }))
+          notify('ok', t('connectOk', { label: serverDisplayName(server) }))
         } catch (connectError) {
           notify('error', t('connectFailed', {
-            label: server.label || server.id,
+            label: serverDisplayName(server),
             message: connectError.message ?? String(connectError),
           }))
         } finally {
@@ -1143,7 +1146,7 @@ window.__ModuleLoader__.load({
 
       const removeSaved = async (server) => {
         if (typeof window !== 'undefined' && typeof window.confirm === 'function'
-          && !window.confirm(t('confirmRemove', { label: server.label || server.id }))) return
+          && !window.confirm(t('confirmRemove', { label: serverDisplayName(server) }))) return
         setBusyId(server.id)
         notify('', '')
         try {
@@ -1151,44 +1154,12 @@ window.__ModuleLoader__.load({
             method: 'POST',
             body: JSON.stringify({ servers: servers.filter(candidate => candidate.id !== server.id).map(toPayload) }),
           })
-          notifySaved(outcome, t('removeOk', { label: server.label || server.id }))
+          notifySaved(outcome, t('removeOk', { label: serverDisplayName(server) }))
           await refresh()
         } catch (removeError) {
           notify('error', t('saveFailed', { message: removeError.message ?? String(removeError) }))
         } finally {
           setBusyId('')
-        }
-      }
-
-      /** Open the rename dialog for one saved server (server label only). */
-      const openRename = (server) => {
-        notify('', '')
-        setRenaming({
-          id: server.id,
-          label: server.label || server.id,
-        })
-      }
-
-      /** Save the rename draft through POST /rename, then refresh local state. */
-      const submitRename = async () => {
-        const draft = renaming
-        if (draft === null || renameBusy) return
-        const label = String(draft.label ?? '').trim()
-        if (label === '') { notify('error', t('renameEmpty')); return }
-        setRenameBusy(true)
-        notify('', '')
-        try {
-          await request('/rename', {
-            method: 'POST',
-            body: JSON.stringify({ id: draft.id, label }),
-          })
-          setRenaming(null)
-          await refresh()
-          notify('ok', t('renameOk', { label }))
-        } catch (renameError) {
-          notify('error', t('renameFailed', { message: renameError.message ?? String(renameError) }))
-        } finally {
-          setRenameBusy(false)
         }
       }
 
@@ -1314,7 +1285,7 @@ window.__ModuleLoader__.load({
             return h('div', { key: server.id, style: { marginBottom: 8 } },
               h('div', { style: styles.historyRow },
               h('div', { style: { flex: 1, minWidth: 170 } },
-                h('div', { style: styles.historyLabel }, server.label || server.id),
+                h('div', { style: styles.historyLabel }, serverDisplayName(server)),
                 h('div', { style: styles.historyMeta }, serverIdentity(server))),
               h(StatusChip, { meta: connectivityMeta(server, tunnels[server.id], entry) }),
               h(StatusChip, { meta: modelMeta(server, entry) }),
@@ -1324,11 +1295,6 @@ window.__ModuleLoader__.load({
                 onClick: () => connectSaved(server),
               }, busyId === server.id ? t('connecting') : t('connect')),
               h('button', {
-                style: styles.button,
-                disabled: busyId !== '' || renameBusy,
-                onClick: () => openRename(server),
-              }, t('rename')),
-              h('button', {
                 style: styles.dangerButton,
                 disabled: busyId !== '',
                 onClick: () => removeSaved(server),
@@ -1336,53 +1302,6 @@ window.__ModuleLoader__.load({
               h(MismatchNotice, { server, entry, onSynced: refresh }))
           }),
         historyBox())
-
-      /**
-       * Rename dialog: one field for the server label. Model display names are
-       * derived by the plugin (模型ID-服务器IP-端口) and are not editable here;
-       * IDs stay fixed (they route requests and selections).
-       */
-      const renameDialog = () => {
-        const draft = renaming
-        if (draft === null) return null
-        const patchLabel = value => setRenaming(current => (
-          current === null ? current : { ...current, label: value }))
-        return h('div', {
-          style: styles.dialogBackdrop,
-          onClick: event => {
-            if (event.target === event.currentTarget && !renameBusy) setRenaming(null)
-          },
-        },
-          h('div', { style: styles.dialog, role: 'dialog', 'aria-label': t('renameServerTitle') },
-            h('div', { style: styles.dialogHead },
-              h('div', { style: styles.dialogTitle }, t('renameServerTitle')),
-              h('span', { style: { flex: 1 } }),
-              h('button', {
-                style: styles.button,
-                disabled: renameBusy,
-                onClick: () => setRenaming(null),
-              }, t('cancel'))),
-            h('p', { style: { ...styles.hint, margin: '0 0 12px' } }, t('renameHint')),
-            h(Field, { label: t('serverDisplayName') },
-              h(TextInput, {
-                value: draft.label,
-                onChange: patchLabel,
-                placeholder: draft.id,
-                disabled: renameBusy,
-              })),
-            h('div', { style: styles.dialogActions },
-              h('button', {
-                style: styles.button,
-                disabled: renameBusy,
-                onClick: () => setRenaming(null),
-              }, t('cancel')),
-              h('button', {
-                style: styles.primaryButton,
-                disabled: renameBusy,
-                onClick: submitRename,
-              }, renameBusy ? t('saving') : t('saveRename'))))
-        )
-      }
 
       const newPage = () => h('div', null,
         h('p', { style: { ...styles.hint, margin: '0 0 12px' } }, t('newPageHint')),
@@ -1407,7 +1326,6 @@ window.__ModuleLoader__.load({
         error !== '' ? h(Notice, { kind: 'error' }, error) : null,
         message !== '' ? h(Notice, { kind: 'ok' }, message) : null,
         page === 'status' ? statusPage() : page === 'existing' ? existingPage() : newPage(),
-        renaming !== null ? renameDialog() : null,
         h('p', { style: { ...styles.hint, marginTop: 8 } }, t('footer')))
     }
 
@@ -1477,7 +1395,7 @@ window.__ModuleLoader__.load({
             h('span', {
               style: styles.cardTitle,
               title: serverIdentity(server) ? t('identityTitle') : undefined,
-            }, (server.label || server.id) + ':' + (serverIdentity(server) ? ' ' + serverIdentity(server) : ''))),
+            }, (serverDisplayName(server)) + ':' + (serverIdentity(server) ? ' ' + serverIdentity(server) : ''))),
           h('div', { style: styles.sideBadges },
             h('span', { style: styles.sideBadge, title: status.label },
               h('span', { style: { ...styles.sideDot, background: status.tone } }),

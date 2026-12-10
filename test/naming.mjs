@@ -330,7 +330,7 @@ const warned = await api('/servers', {
   body: JSON.stringify({
     servers: [
       direct('twin-a', '双胞胎', multiPort, [{ id: 'alpha' }]),
-      direct('twin-b', '双胞胎', multiPort, [{ id: 'beta' }]),
+      direct('twin-b', '双胞胎', multiPort, [{ id: 'alpha' }]),
     ],
   }),
 })

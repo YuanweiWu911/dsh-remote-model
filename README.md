@@ -16,7 +16,7 @@
   起不可手填；上下文窗口与最大输出由插件自动读取远端 `/v1/models` 的 `max_model_len`
   （llama.cpp 端点则是 `meta.n_ctx`）维护，0.1.0+23 起新建模型无需手填，0.1.0+25 起新增模型页
   不再显示这两个字段；0.1.0+28 起新增模型页只留一个模型 ID 输入框，0.1.0+31 起该输入框可留空
-  ——保存时自动读取端点模型列表并全部接入；0.1.0+33 起该输入框也去掉，保存时始终自动接入端点全部模型）。
+  ——保存时自动读取端点模型列表并全部接入；0.1.0+33 起该输入框也去掉，保存时始终自动接入端点全部模型）；服务器显示名与模型显示名统一由插件自动生成 `模型ID-服务器IP-远端模型端口`，0.1.0+34 起新增页不再有「显示名称」输入框，「已有模型」页的重命名按钮也已移除（`POST /rename` 仅保留给旧脚本）。
 - 两种连接方式
   - `ssh`（默认）：用密码登录远程服务器，`forwardOut` 到 `127.0.0.1:<远端端口>`（vLLM 默认 8001），
     本机监听 `127.0.0.1:0` 随机端口，模型请求走 `http://127.0.0.1:<端口>/v1`。断线后每 4 秒自动重连。
@@ -54,9 +54,10 @@
   服务器被删除的记录会标记「服务器已删除」，需要重新添加并填写密码。
 - 「状态」页同时显示最近 40 条插件日志。
 - 保存后立即生效：适配器是每台服务器一个，内部实时读配置，不需要重启 DSH。
-- 重命名（0.1.0+20）：「已有模型」页每台服务器在「删除服务器」旁新增「重命名」按钮，
-  弹窗可改服务器显示名称和每个模型的显示名称；保存后设置页、右侧栏与对话栏的模型选择器
-  （provider 分组名 / 模型名）立即同步，provider ID 与模型 ID 不变（不影响已选模型与请求路由）。
+- 显示名自动生成（0.1.0+34，取代 0.1.0+20 的重命名）：服务器与模型显示名统一为
+  `模型ID-服务器IP-远端模型端口`（SSH 用 SSH 主机 + 远端模型端口，direct 用 Base URL 主机 + 端口），
+  新增页没有「显示名称」输入框、「已有模型」页没有重命名按钮；provider ID 与模型 ID 不变。
+  旧客户端调用 `POST /rename` 仅改写存储的 `label`，展示仍以派生名为准。
 - 模型名一致性（0.1.0+21）：插件里的「名称」有多处副本（远端 `/v1/models` 的 id、配置里的
   `models[].id` 与显示名、provider 分组名、右侧栏与选择器里的展示名），任何一处错位都只在
   真正调用时才暴露。现在：
@@ -92,12 +93,12 @@ cd ~/.dsh/profiles/desktop && pnpm add "link:D:/path/to/dsh-remote-model"
 1. 打开 设置 → 「远程模型」（侧边栏最下面一组，图标是两条横杠）。页面分三个页签：
    **状态**（只读）、**已有模型**、**新增模型**。
 2. 「新增模型」页签，填：
-   - **显示名称**：例如「实验室 4090」；`provider` 会自动生成为 `remote-<随机 ID>`。
+   - **显示名称**：无需填写，保存时按「模型ID-服务器IP-远端模型端口」自动生成；`provider` 会自动生成为 `remote-<随机 ID>`。
    - **连接方式**：`ssh` 或 `direct`。
    - ssh：主机（IP）、端口（22）、用户名、密码；远端模型端口（vLLM 一般 8001）。
    - direct：Base URL，例如 `http://192.168.182.124:8001/v1`。
-   - 模型：至少一个，`id` 必须和 vLLM 的 `--served-model-name` 一致。
-3. 点「测试连接」——成功会列出远端 `/v1/models` 返回的 id，可以照着填模型 id；测试本身不保存。
+   - 模型：无需填写——保存时自动读取端点 `/v1/models` 并接入全部模型；确需裁剪时保存后编辑 `servers.json` 的 `models` 数组。
+3. 点「测试连接」——成功会列出远端 `/v1/models` 返回的 id 与耗时；测试本身不保存。
 4. 点「保存并启用」。之后在 DSH 模型选择器里选该服务器显示名下的模型即可对话；
    已保存的服务器在「已有模型」页签里，点每行的「连接」可随时重新建隧道并探测。
 
@@ -139,8 +140,8 @@ index.js   host 半：HTTP 路由 + 服务器存储 + ssh2 隧道 + 每服务器
 | --- | --- | --- |
 | GET | `/dsh-remote-model/api/state` | 服务器、隧道/健康状态（含 `models`、`meta`、`reconciled`、`mismatch`）、历史连接、providers、最近日志 |
 | POST | `/dsh-remote-model/api/servers` | 整体保存服务器数组（带校验，失败返回 400 + errors；成功返回 `warnings`：重名/远端缺 id 等非致命提醒） |
-| POST | `/dsh-remote-model/api/models/sync` | `{id, apply?}` 按远端 `/v1/models` 改写该服务器的模型 id 与上下文长度（保留显示名）；`apply:false` 只预演，未探测成功返回 409 |
-| POST | `/dsh-remote-model/api/rename` | `{id, label?, models?: [{id, name}]}` 只改显示名称（≤80 字符）；未知 id 返回 404，空名称返回 400 |
+| POST | `/dsh-remote-model/api/models/sync` | `{id, apply?}` 按远端 `/v1/models` 改写该服务器的模型 id 与上下文长度（显示名派生，无需保留）；`apply:false` 只预演，未探测成功返回 409 |
+| POST | `/dsh-remote-model/api/rename` | 旧接口：`{id, label?, models?}` 改写存储的 label（展示名始终自动生成，界面不再调用）；未知 id 返回 404 |
 | POST | `/dsh-remote-model/api/password` | `{id, password}` 写入；`password: ""` 删除 |
 | POST | `/dsh-remote-model/api/test` | `{server, password?}` 真连一次并读 `/v1/models` |
 | POST | `/dsh-remote-model/api/tunnel` | `{id, action:"connect"\|"close"}` |
@@ -153,11 +154,11 @@ index.js   host 半：HTTP 路由 + 服务器存储 + ssh2 隧道 + 每服务器
 ## 测试
 
 ```bash
-node test/smoke.mjs    # 直连模式全链路：保存→/test→重命名（provider 元数据刷新）→adapter 流式输出→不泄露密码
+node test/smoke.mjs    # 直连模式全链路：保存→/test（provider 元数据刷新）→adapter 流式输出→不泄露密码
 node test/tunnel.mjs   # 进程内 ssh2 服务器：错误密码被拒、隧道转发、流式输出、断开重连
 node test/reload.mjs   # 热重载：重复注册路由不炸、失效 context 下保存仍可用
 node test/health.mjs   # 健康探测引擎：上线/离线翻转、强制探测、无密码 SSH 的干净错误
-node test/client.mjs   # 客户端 bundle：三页签切换、状态页只读、连接/探测、重命名弹窗（取消/校验/保存）、新增模型测试与保存、右侧栏紧凑状态与可用模型
+node test/client.mjs   # 客户端 bundle：三页签切换、状态页只读、连接/探测、显示名自动生成（无重命名入口）、新增模型测试与保存、右侧栏紧凑状态与可用模型
 node test/boot.mjs     # 重启后加载 history.json；服务器已删除时的可读错误
 node test/naming.mjs   # 模型名一致性：空/重复 id 校验、model-1 自动改名、多模型歧义与一键同步、404 文案、重名 label 提醒
 ```
