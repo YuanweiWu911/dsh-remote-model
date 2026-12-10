@@ -35,8 +35,21 @@ export const inject = ['llm', 'webServer']
 const ROUTE_PREFIX = '/dsh-remote-model/api'
 const PROVIDER_PREFIX = 'remote-'
 const USER_AGENT = 'dsh-remote-model/0.1.0'
-const BUILD = '0.1.0+23'
+const BUILD = '0.1.0+24'
 const MAX_BODY_BYTES = 4 * 1024 * 1024
+
+// Thinking level picker → budget_tokens. The wire protocol (vLLM's Anthropic
+// /v1/messages) requires 1024 <= budget_tokens < max_tokens, so every level is
+// clamped into that window and `extra` means "as long as the model allows".
+const THINKING_LEVELS = ['low', 'medium', 'high', 'extra']
+const THINKING_LEVEL_BUDGET = { low: 2048, medium: 8192, high: 16384, extra: Number.POSITIVE_INFINITY }
+
+function resolveThinkingBudget(server, maxTokens) {
+  const level = THINKING_LEVELS.includes(server.thinkingLevel) ? server.thinkingLevel : 'medium'
+  const cap = maxTokens - 1
+  if (!(cap >= 1024)) return 0
+  return Math.max(1024, Math.min(THINKING_LEVEL_BUDGET[level], cap))
+}
 
 /* ------------------------------------------------------------------ paths */
 
@@ -185,7 +198,6 @@ function normalizeServer(raw, index) {
   const connection = raw?.connection === 'direct' ? 'direct' : 'ssh'
   const sshPort = Number(raw?.sshPort)
   const remotePort = Number(raw?.remotePort)
-  const thinkingBudget = Number(raw?.thinkingBudget)
   const temperature = Number(raw?.temperature)
   const models = Array.isArray(raw?.models) && raw.models.length > 0
     ? raw.models.map(normalizeModel)
@@ -203,7 +215,7 @@ function normalizeServer(raw, index) {
     remoteBaseURL: typeof raw?.remoteBaseURL === 'string' ? raw.remoteBaseURL.trim() : '',
     apiKey: typeof raw?.apiKey === 'string' ? raw.apiKey : '',
     thinkingMode: raw?.thinkingMode === 'disabled' ? 'disabled' : raw?.thinkingMode === 'enabled' ? 'enabled' : 'auto',
-    thinkingBudget: Number.isFinite(thinkingBudget) && thinkingBudget >= 1024 ? Math.round(thinkingBudget) : 8192,
+    thinkingLevel: THINKING_LEVELS.includes(raw?.thinkingLevel) ? raw.thinkingLevel : 'medium',
     // maxTokens is derived from the first model: the endpoint's max_model_len
     // is the single source of truth, and syncModelFacts keeps it in sync.
     maxTokens: models[0].maxTokens,
@@ -889,8 +901,8 @@ function buildBody(server, options) {
   if (system !== '') body.system = system
   if (typeof server.temperature === 'number') body.temperature = options.temperature ?? server.temperature
   if (server.thinkingMode === 'enabled') {
-    body.thinking = { type: 'enabled' }
-    if (server.thinkingBudget > 0) body.thinking.budget_tokens = server.thinkingBudget
+    const budget = resolveThinkingBudget(server, body.max_tokens)
+    if (budget > 0) body.thinking = { type: 'enabled', budget_tokens: budget }
   } else if (server.thinkingMode === 'disabled') {
     body.thinking = { type: 'disabled' }
   }

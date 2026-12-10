@@ -11,7 +11,8 @@
 ## 功能
 
 - 服务器增删改查：名称、SSH 主机/端口/用户名/密码、远端模型端口、直连 Base URL、API Key、
-  thinking 模式与预算、temperature、模型列表（id/显示名；上下文窗口与最大输出由插件自动读取
+  thinking 模式与档位（low/medium/high/extra，插件自动换算 `budget_tokens`）、temperature、
+  模型列表（id/显示名；上下文窗口与最大输出由插件自动读取
   远端 `/v1/models` 的 `max_model_len` 填写，0.1.0+23 起新建模型无需手填）。
 - 两种连接方式
   - `ssh`（默认）：用密码登录远程服务器，`forwardOut` 到 `127.0.0.1:<远端端口>`（vLLM 默认 8001），

@@ -113,7 +113,7 @@ const server = {
   remoteBaseURL: '',
   apiKey: 'local',
   thinkingMode: 'auto',
-  thinkingBudget: 8192,
+  thinkingLevel: 'medium',
   maxTokens: 2048,
   models: [{ id: 'tunnel-model', name: 'Tunnel model', contextWindow: 32768, maxTokens: 2048 }],
 }

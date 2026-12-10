@@ -147,7 +147,7 @@ const server = {
   remoteBaseURL: 'http://127.0.0.1:' + modelPort + '/v1',
   apiKey: 'secret-key',
   thinkingMode: 'disabled',
-  thinkingBudget: 8192,
+  thinkingLevel: 'medium',
   maxTokens: 4096,
   temperature: 0.2,
   models: [{ id: 'fake-model', name: 'Fake', contextWindow: 65536, maxTokens: 4096 }],
@@ -314,6 +314,34 @@ for await (const event of adapter.stream({
 const autoUpstream = requests.find(request => request.url === '/v1/messages')
 assert.ok(autoUpstream !== undefined, 'second upstream request captured')
 assert.equal(JSON.parse(autoUpstream.body).max_tokens, 4096, 'per-model max output is used without an explicit maxTokens')
+
+/* -------------------------------------- thinking level → budget_tokens */
+// budget_tokens is derived from the level picker, clamped to [1024, max_tokens-1].
+async function streamThinking(overrides, options = {}) {
+  await api('/servers', { method: 'POST', body: JSON.stringify({ servers: [{ ...server, ...overrides }] }) })
+  requests.length = 0
+  const current = adapters.get('remote-fake')
+  for await (const event of current.stream({
+    model: 'fake-model',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    ...options,
+  })) { /* drain */ }
+  const request = requests.find(item => item.url === '/v1/messages')
+  assert.ok(request !== undefined, 'thinking upstream request captured')
+  return JSON.parse(request.body)
+}
+
+assert.deepEqual((await streamThinking({ thinkingMode: 'enabled', thinkingLevel: 'low' })).thinking,
+  { type: 'enabled', budget_tokens: 2048 }, 'low = 2048')
+assert.equal((await streamThinking({ thinkingMode: 'enabled', thinkingLevel: 'high' })).thinking.budget_tokens,
+  4095, 'high is clamped below the 4096 max output')
+assert.equal((await streamThinking({ thinkingMode: 'enabled', thinkingLevel: 'extra' })).thinking.budget_tokens,
+  4095, 'extra = max output - 1')
+assert.equal((await streamThinking({ thinkingMode: 'enabled', thinkingLevel: 'low' }, { maxTokens: 1500 })).thinking.budget_tokens,
+  1499, 'an explicit maxTokens shrinks the budget too')
+assert.equal((await streamThinking({ thinkingMode: 'auto', thinkingLevel: 'extra' })).thinking,
+  undefined, 'auto follows the server default and sends no thinking field')
+await api('/servers', { method: 'POST', body: JSON.stringify({ servers: [server] }) })
 
 /* -------------------------------------------- password round-trip (SSH) */
 

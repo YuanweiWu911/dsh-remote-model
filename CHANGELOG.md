@@ -1,5 +1,23 @@
 # Changelog — dsh-remote-model
 
+## 0.1.0+24 — 思考预算改为档位选择（low/medium/high/extra）自动换算 `budget_tokens`
+
+用户反馈（截图）：「思考预算 tokens」要手填数字，不知道填多少合适；希望改成 4 个档位
+low（轻思考，快答）/ medium（日常）/ high（复杂推理）/ extra（硬核/最长），插件按档位自动计算。
+
+- 服务器配置字段 `thinkingBudget`（数字）改为 `thinkingLevel`（`low`/`medium`/`high`/`extra`），
+  默认 `medium`；旧配置缺少该字段时自动回落 `medium`，无需迁移。
+- `budget_tokens` 由档位换算并钳制在协议硬约束内（`>= 1024` 且 `< max_tokens`）：
+  low `2048`、medium `8192`、high `16384`、extra `max_tokens - 1`（「最长」）；
+  有效 `max_tokens` 以请求实际值（显式 `maxTokens` 优先）为准，且 `max_tokens <= 1024` 时
+  不下发 thinking 字段以免违反约束。
+- `思考模式` 的语义不变：`auto` 不传 thinking（跟随远端默认）、`enabled` 传
+  `{ type: 'enabled', budget_tokens }`、`disabled` 传 `{ type: 'disabled' }`。
+- 设置页「新增模型」表单：`思考预算 tokens` 输入框改为 `思考档位` 下拉框，带档位说明与悬停提示。
+- 测试：`test/smoke.mjs` 新增断言——`low` → `2048`；`high` 在 `max_tokens=4096` 时被钳制为
+  `4095`；`extra` → `4095`；显式 `maxTokens=1500` 时 `low` 收缩为 `1499`；`auto` 不下发
+  thinking 字段。`node test/{boot,client,health,naming,reload,smoke,tunnel}.mjs` 全部通过。
+
 ## 0.1.0+23 — 新建模型不再手填上下文窗口和最大输出：插件自动读取远端 `max_model_len`
 
 用户反馈：新建模型要手填 `max_tokens`，容易填错（填大了 vLLM 直接 400，填小了输出被截断）；
