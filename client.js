@@ -79,11 +79,8 @@ window.__ModuleLoader__.load({
         apiKeyLabel: 'API Key（可选）',
         modelsLabel: '模型',
         modelId: '模型 ID',
-        modelName: '名称',
-        modelsAutoHint: '上下文窗口与最大输出由插件探测时自动从远端读取并维护，无需填写。',
-        modelSpeed: '速率(token/s)',
-        addModel: '添加模型',
-        removeModel: '移除',
+        modelIdHint: '必须与远端 /v1/models 返回的模型 ID 完全一致，例如 qwen38、qwen38-gguf',
+        modelsAutoHint: '只需填远端模型 ID。显示名称、上下文窗口与最大输出都由插件探测时自动读取维护；一个端点有多个模型时，保存后在状态页点「同步模型名」自动补全。',
         removeServer: '删除服务器',
         removeOk: '已删除服务器「{{label}}」',
         confirmRemove: '确认删除服务器「{{label}}」？',
@@ -237,11 +234,8 @@ window.__ModuleLoader__.load({
         apiKeyLabel: 'API key (optional)',
         modelsLabel: 'Models',
         modelId: 'Model ID',
-        modelName: 'Name',
-        modelsAutoHint: 'Context window and max output are read from the endpoint automatically; nothing to fill in.',
-        modelSpeed: 'Speed (token/s)',
-        addModel: 'Add model',
-        removeModel: 'Remove',
+        modelIdHint: 'Must exactly match a model ID from the endpoint\'s /v1/models, e.g. qwen38 or qwen38-gguf',
+        modelsAutoHint: 'Only the remote model ID is needed. Display name, context window and max output are read from the endpoint automatically; when one endpoint serves several models, use 同步模型名 on the status page to import the rest.',
         removeServer: 'Delete server',
         removeOk: 'Removed {{label}}',
         confirmRemove: 'Delete server "{{label}}"?',
@@ -784,51 +778,20 @@ window.__ModuleLoader__.load({
 
     function ModelRows(props) {
       const { server, index, patchServer } = props
-      const models = server.models
-
-      const patchModel = (modelIndex, key, value) => {
-        const next = models.map((model, i) => (i === modelIndex ? { ...model, [key]: value } : model))
-        patchServer(index, 'models', next)
-      }
-
-      const removeModel = (modelIndex) => {
-        patchServer(index, 'models', models.filter((_, i) => i !== modelIndex))
-      }
+      // 新增模型页只填一个远端模型 ID：显示名称、上下文窗口、最大输出都由
+      // 探测自动维护；一个端点多个模型时，保存后在状态页点「同步模型名」补全。
+      const model = server.models[0] ?? emptyModel()
+      const patchId = value => patchServer(index, 'models', [{ ...model, id: value }])
 
       return h('div', null,
         h('div', { style: styles.sectionTitle }, t('modelsLabel')),
         h('div', { style: styles.hint }, t('modelsAutoHint')),
-        h('table', { style: styles.modelsTable },
-          h('thead', null,
-            h('tr', null,
-              h('th', { style: styles.th }, t('modelId')),
-              h('th', { style: styles.th }, t('modelName')),
-              h('th', { style: styles.th }, ''))),
-          h('tbody', null,
-            models.map((model, modelIndex) => h('tr', { key: modelIndex },
-              h('td', { style: styles.td },
-                h(TextInput, {
-                  value: model.id,
-                  placeholder: 'qwen38',
-                  onChange: value => patchModel(modelIndex, 'id', value),
-                })),
-              h('td', { style: styles.td },
-                h(TextInput, {
-                  value: model.name,
-                  placeholder: 'Qwen3.8-27B',
-                  onChange: value => patchModel(modelIndex, 'name', value),
-                })),
-              h('td', { style: styles.td },
-                h('button', {
-                  style: styles.dangerButton,
-                  onClick: () => removeModel(modelIndex),
-                  disabled: models.length <= 1,
-                }, t('removeModel'))))))),
-        h('div', { style: { marginTop: 6 } },
-          h('button', {
-            style: styles.button,
-            onClick: () => patchServer(index, 'models', [...models, emptyModel()]),
-          }, t('addModel'))))
+        h(Field, { label: t('modelId'), hint: t('modelIdHint') },
+          h(TextInput, {
+            value: model.id,
+            placeholder: 'qwen38',
+            onChange: patchId,
+          })))
     }
 
     /**
