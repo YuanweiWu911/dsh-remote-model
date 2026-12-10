@@ -35,7 +35,7 @@ export const inject = ['llm', 'webServer']
 const ROUTE_PREFIX = '/dsh-remote-model/api'
 const PROVIDER_PREFIX = 'remote-'
 const USER_AGENT = 'dsh-remote-model/0.1.0'
-const BUILD = '0.1.0+21'
+const BUILD = '0.1.0+23'
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 
 /* ------------------------------------------------------------------ paths */
@@ -185,7 +185,6 @@ function normalizeServer(raw, index) {
   const connection = raw?.connection === 'direct' ? 'direct' : 'ssh'
   const sshPort = Number(raw?.sshPort)
   const remotePort = Number(raw?.remotePort)
-  const maxTokens = Number(raw?.maxTokens)
   const thinkingBudget = Number(raw?.thinkingBudget)
   const temperature = Number(raw?.temperature)
   const models = Array.isArray(raw?.models) && raw.models.length > 0
@@ -205,7 +204,9 @@ function normalizeServer(raw, index) {
     apiKey: typeof raw?.apiKey === 'string' ? raw.apiKey : '',
     thinkingMode: raw?.thinkingMode === 'disabled' ? 'disabled' : raw?.thinkingMode === 'enabled' ? 'enabled' : 'auto',
     thinkingBudget: Number.isFinite(thinkingBudget) && thinkingBudget >= 1024 ? Math.round(thinkingBudget) : 8192,
-    maxTokens: Number.isFinite(maxTokens) && maxTokens > 0 ? Math.round(maxTokens) : models[0].maxTokens,
+    // maxTokens is derived from the first model: the endpoint's max_model_len
+    // is the single source of truth, and syncModelFacts keeps it in sync.
+    maxTokens: models[0].maxTokens,
     temperature: Number.isFinite(temperature) && temperature >= 0 ? temperature : undefined,
     systemSuffix: typeof raw?.systemSuffix === 'string' ? raw.systemSuffix : '',
     models,
@@ -406,38 +407,44 @@ async function reconcileModelId(server, served) {
 
 /**
  * Rebuild one server's model list from what the endpoint actually serves.
- * Configured entries keep their display name, context window and token limits;
- * only ids are replaced (in order, for entries the endpoint no longer serves).
- * Served models nobody configured are appended. `max_model_len` reported by the
- * endpoint overwrites the context window, because that number is a fact.
+ * Configured entries keep their display name; only ids are replaced (in order,
+ * for entries the endpoint no longer serves). Served models nobody configured
+ * are appended. `max_model_len` reported by the endpoint overwrites both the
+ * context window and the max output, because that number is a fact.
  */
 function planModelSync(server, served, meta) {
   const facts = meta ?? {}
+  const factsFor = id => {
+    const limit = Number(facts[id]?.maxModelLen)
+    return Number.isFinite(limit) && limit > 0 ? Math.round(limit) : 0
+  }
   const configuredIds = server.models.map(model => model.id)
   const unclaimed = served.filter(id => !configuredIds.includes(id))
   let cursor = 0
   const models = server.models.map(model => {
-    const limit = Number(facts[model.id]?.maxModelLen)
-    const contextWindow = Number.isFinite(limit) && limit > 0 ? Math.round(limit) : model.contextWindow
-    if (served.includes(model.id)) return { ...model, contextWindow }
+    const limit = factsFor(model.id)
+    const contextWindow = limit > 0 ? limit : model.contextWindow
+    const maxTokens = limit > 0 ? limit : model.maxTokens
+    if (served.includes(model.id)) return { ...model, contextWindow, maxTokens }
     const replacement = unclaimed[cursor]
-    if (replacement === undefined) return { ...model, contextWindow }
+    if (replacement === undefined) return { ...model, contextWindow, maxTokens }
     cursor += 1
-    const nextLimit = Number(facts[replacement]?.maxModelLen)
+    const nextLimit = factsFor(replacement)
     return {
       ...model,
       id: replacement,
-      contextWindow: Number.isFinite(nextLimit) && nextLimit > 0 ? Math.round(nextLimit) : contextWindow,
+      contextWindow: nextLimit > 0 ? nextLimit : contextWindow,
+      maxTokens: nextLimit > 0 ? nextLimit : maxTokens,
     }
   })
   for (const id of served) {
     if (models.some(model => model.id === id)) continue
-    const limit = Number(facts[id]?.maxModelLen)
+    const limit = factsFor(id)
     models.push({
       id,
       name: id,
-      contextWindow: Number.isFinite(limit) && limit > 0 ? Math.round(limit) : 131072,
-      maxTokens: 32768,
+      contextWindow: limit > 0 ? limit : 131072,
+      maxTokens: limit > 0 ? limit : 32768,
       tokensPerSec: 0,
     })
   }
@@ -449,10 +456,40 @@ function planModelSync(server, served, meta) {
     if (after.contextWindow !== model.contextWindow) {
       changes.push(after.id + ' 上下文 ' + model.contextWindow + ' -> ' + after.contextWindow)
     }
+    if (after.maxTokens !== model.maxTokens) {
+      changes.push(after.id + ' 最大输出 ' + model.maxTokens + ' -> ' + after.maxTokens)
+    }
   })
   const beforeCount = server.models.length
   for (const model of models.slice(beforeCount)) changes.push('新增 ' + model.id)
   return { models, changes }
+}
+
+/**
+ * The endpoint's max_model_len is a fact: whenever a probe sees it, each model's
+ * context window and max output (and the server-level fallback) follow it, no
+ * matter when or how the model was created. Persisted only when something
+ * actually changes.
+ */
+async function syncModelFacts(serverId, meta) {
+  const server = findServer(serverId)
+  if (server === undefined || server.enabled === false) return
+  const facts = meta ?? {}
+  let changed = false
+  const models = server.models.map(model => {
+    const limit = Number(facts[model.id]?.maxModelLen)
+    if (!Number.isFinite(limit) || limit <= 0) return model
+    const value = Math.round(limit)
+    if (model.contextWindow === value && model.maxTokens === value) return model
+    changed = true
+    return { ...model, contextWindow: value, maxTokens: value }
+  })
+  const maxTokens = models[0]?.maxTokens ?? server.maxTokens
+  if (!changed && server.maxTokens === maxTokens) return
+  const next = { ...server, models, maxTokens }
+  store.servers = store.servers.map(candidate => (candidate.id === serverId ? next : candidate))
+  await persistStore(store.servers)
+  logBoth('auto-set context window and max tokens on ' + serverId + ' from endpoint max_model_len')
 }
 
 /** Ask the model endpoint for its /models list through the tunnel (or direct). */
@@ -499,6 +536,9 @@ async function probeServer(server, force = false) {
       const reconciled = await reconcileModelId(server, models).catch(error => {
         logBoth('reconcile model id on ' + server.id + ' failed: ' + (error?.message ?? error))
         return null
+      })
+      await syncModelFacts(server.id, meta).catch(error => {
+        logBoth('sync model facts on ' + server.id + ' failed: ' + (error?.message ?? error))
       })
       return setHealth(server.id, {
         state: 'online', error: null, models, meta, reconciled,
@@ -837,11 +877,11 @@ function buildSystem(server, options) {
 }
 
 function buildBody(server, options) {
-  const models = server.models
-  const fallback = models[0]
+  const wireModel = requestModel(server, options)
+  const entry = server.models.find(model => model.id === wireModel) ?? server.models[0]
   const body = {
-    model: requestModel(server, options),
-    max_tokens: options.maxTokens ?? server.maxTokens ?? fallback.maxTokens,
+    model: wireModel,
+    max_tokens: options.maxTokens ?? entry?.maxTokens ?? server.maxTokens,
     stream: true,
     messages: buildMessages(options),
   }
@@ -1575,7 +1615,7 @@ async function handle(req, res) {
       if (body?.apply === false) {
         return sendJson(res, 200, { ok: true, changes: plan.changes, models: plan.models })
       }
-      const next = { ...server, models: plan.models }
+      const next = { ...server, models: plan.models, maxTokens: plan.models[0]?.maxTokens ?? server.maxTokens }
       store.servers = store.servers.map(candidate => (candidate.id === server.id ? next : candidate))
       await persistStore(store.servers)
       refreshProviderDisplay(server.id)

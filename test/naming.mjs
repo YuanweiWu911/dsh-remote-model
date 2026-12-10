@@ -52,6 +52,7 @@ await new Promise(resolve => singleServer.listen(0, '127.0.0.1', resolve))
 const singlePort = singleServer.address().port
 
 /** Serves two models and rejects an unknown model name exactly like vLLM. */
+let lastMessageBody = null
 const multiServer = http.createServer((req, res) => {
   let body = ''
   req.on('data', chunk => { body += chunk })
@@ -68,7 +69,10 @@ const multiServer = http.createServer((req, res) => {
     }
     if (req.url.endsWith('/messages')) {
       let model = ''
-      try { model = JSON.parse(body).model } catch { model = '' }
+      try {
+        lastMessageBody = JSON.parse(body)
+        model = lastMessageBody.model
+      } catch { model = '' }
       if (model !== 'alpha' && model !== 'beta') {
         res.writeHead(404, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ type: 'error', error: { type: 'NotFoundError', message: 'The model `' + model + '` does not exist.' } }))
@@ -182,9 +186,13 @@ assert.equal(solo.mismatch, null, 'no mismatch once repaired')
 assert.equal(soloHealth.reconciled?.from, 'model-1', JSON.stringify(soloHealth))
 assert.equal(soloHealth.reconciled?.to, 'qwen38', JSON.stringify(soloHealth))
 assert.equal(soloHealth.meta.qwen38.maxModelLen, 262144)
+assert.equal(solo.models[0].maxTokens, 262144, 'max output follows max_model_len, not the manual 8192')
+assert.equal(solo.models[0].contextWindow, 262144, 'context window follows max_model_len on a plain probe')
 
 const onDisk = JSON.parse(await fsp.readFile(path.join(tmp, 'servers.json'), 'utf8'))
 assert.equal(onDisk.servers[0].models[0].id, 'qwen38', 'repaired id is persisted')
+assert.equal(onDisk.servers[0].models[0].maxTokens, 262144, 'auto-set max output is persisted')
+assert.equal(onDisk.servers[0].models[0].contextWindow, 262144, 'auto-set context window is persisted')
 
 /* ------------------- 4. ambiguous drift: mismatch + /models/sync --------- */
 
@@ -212,6 +220,7 @@ assert.equal(pair.models[0].id, 'first', 'an ambiguous drift is not renamed behi
 const dryRun = await api('/models/sync', { method: 'POST', body: JSON.stringify({ id: 'pair', apply: false }) })
 assert.equal(dryRun.status, 200, JSON.stringify(dryRun.body))
 assert.ok(dryRun.body.changes.length >= 2, JSON.stringify(dryRun.body.changes))
+assert.ok(dryRun.body.changes.some(change => change.includes('最大输出')), JSON.stringify(dryRun.body.changes))
 current = await state()
 assert.equal(current.servers.find(server => server.id === 'pair').models[0].id, 'first', 'dry run changes nothing')
 
@@ -226,6 +235,8 @@ assert.deepEqual(syncedPair.models.map(model => model.id), ['alpha', 'beta'])
 assert.deepEqual(syncedPair.models.map(model => model.name), ['一号', '二号'], 'display names are kept')
 assert.equal(syncedPair.models[0].contextWindow, 65536, 'context window follows max_model_len')
 assert.equal(syncedPair.models[1].contextWindow, 8192, 'context window follows max_model_len')
+assert.equal(syncedPair.models[0].maxTokens, 65536, 'max output follows max_model_len')
+assert.equal(syncedPair.models[1].maxTokens, 8192, 'max output follows max_model_len')
 assert.equal(syncedPair.mismatch, null)
 
 /* ------------------ 5. a 404 reads as a naming problem, not a tunnel ----- */
@@ -246,6 +257,18 @@ assert.ok(failure !== null, 'a missing model must fail')
 assert.match(failure.message, /模型名不匹配/, failure.message)
 assert.match(failure.message, /远端实际提供：alpha, beta/, failure.message)
 assert.doesNotMatch(failure.message, /SSH 密码/, failure.message)
+
+/* ---------------- 5b. each model's auto max output rides the request ------ */
+
+lastMessageBody = null
+const okEvents = []
+for await (const event of adapter.stream({
+  model: 'beta',
+  messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+})) okEvents.push(event)
+assert.ok(lastMessageBody !== null, 'the request reached the endpoint')
+assert.equal(lastMessageBody.model, 'beta')
+assert.equal(lastMessageBody.max_tokens, 8192, 'beta carries its own max_model_len, not alpha\'s 65536')
 
 /* ------------------------------ 6. duplicate display labels warn --------- */
 

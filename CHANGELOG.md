@@ -1,5 +1,25 @@
 # Changelog — dsh-remote-model
 
+## 0.1.0+23 — 新建模型不再手填上下文窗口和最大输出：插件自动读取远端 `max_model_len`
+
+用户反馈：新建模型要手填 `max_tokens`，容易填错（填大了 vLLM 直接 400，填小了输出被截断）；
+进一步要求 `contextWindow` 也不要手填——都直接从服务器模型端读取，降低配置复杂度。
+
+- `GET /v1/models` 的 `max_model_len` 是唯一事实源：每次探测成功时 `syncModelFacts` 把每个模型
+  的 `contextWindow` 与 `maxTokens`（以及服务器级 fallback）自动对齐并持久化，日志记
+  `auto-set context window and max tokens ...`；只在值真的变化时写盘。
+- 保存时不再读取服务器级 `maxTokens`（恒派生自第一个模型）；`/models/sync` 同步时同样自动覆盖
+  这两个字段，变更列表新增 `X 最大输出 A -> B`。
+- 请求级 `max_tokens` 默认取所请求模型自己的值（`resolveModel.defaultMaxTokens` 随之同步），
+  不再退化为服务器级单一值；调用方显式传 `maxTokens` 时仍以显式值为准。
+- 设置页「新增模型」表单：模型表「上下文窗口」「最大输出」两列改为只读展示（标题标注
+  「（自动）」+ 悬停提示），删除服务器级 `maxTokens` 输入框；模型 ID 与显示名仍可编辑。
+- 测试：`test/naming.mjs` 新增断言——保存时故意填错 `contextWindow/maxTokens`，普通探测后
+  自动纠正为远端 `262144`；「模型名同步」把 `first/second` 对齐为 `alpha/beta` 后
+  `maxTokens` 分别为 `65536/8192`；向 `beta` 发请求（不传 `maxTokens`）时上游收到 `8192`。
+  `test/smoke.mjs` 新增：不传 `maxTokens` 时上游收到模型自身 `4096`。
+  `node test/{boot,client,health,naming,reload,smoke,tunnel}.mjs` 全部通过。
+
 ## 0.1.0+22 — 模型选择器用颜色标出「可用 / 存在但未激活」
 
 用户反馈（截图）：状态栏能看到 3 个远程模型，其中 `124-qwen38-FP8` 是红的（vLLM 没开）；

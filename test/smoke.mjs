@@ -305,6 +305,16 @@ assert.equal(sent.tools[0].name, 'read_file')
 assert.equal(sent.tools[0].input_schema.type, 'object')
 assert.equal(sent.messages[0].role, 'user')
 
+// Without an explicit maxTokens the request carries the model's own value.
+requests.length = 0
+for await (const event of adapter.stream({
+  model: 'fake-model',
+  messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+})) { /* drain */ }
+const autoUpstream = requests.find(request => request.url === '/v1/messages')
+assert.ok(autoUpstream !== undefined, 'second upstream request captured')
+assert.equal(JSON.parse(autoUpstream.body).max_tokens, 4096, 'per-model max output is used without an explicit maxTokens')
+
 /* -------------------------------------------- password round-trip (SSH) */
 
 const pwServer = {
