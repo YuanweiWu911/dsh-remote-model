@@ -1,5 +1,14 @@
 # Changelog — dsh-remote-model
 
+## 0.1.0+27 — 界面不再展示「Provider · remote-xxxx」标记
+
+用户反馈：状态页/已有模型页/新增表单里那串 `Provider · remote-xxxx` 只是内部标识，
+对日常使用没有意义。探测/注册仍依赖该 ID，因此只做显示层改动：
+
+- 状态页卡片、新增模型页、已有模型页、重命名对话框不再渲染 provider 标记；
+- 界面文案同步去掉 `remote-<ID>` 字样（副标题、ID 提示、重命名提示、页脚）；
+- 纯前端改动，无需重启 DSH，刷新页面即可；provider ID 本身不变，已有会话不受影响。
+
 ## 0.1.0+26 — 自动同步识别 llama.cpp 的 meta.n_ctx
 
 用户反馈：llama.cpp 端点（`llama-server`）的 `/v1/models` 只返回 `meta.n_ctx`、没有
