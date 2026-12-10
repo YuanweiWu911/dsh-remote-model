@@ -1,0 +1,293 @@
+# Changelog — dsh-remote-model
+
+## 0.1.0+22 — 模型选择器用颜色标出「可用 / 存在但未激活」
+
+用户反馈（截图）：状态栏能看到 3 个远程模型，其中 `124-qwen38-FP8` 是红的（vLLM 没开）；
+但在对话框的模型选择栏里，三个模型长得一模一样，只有点下去报错才知道哪个没开。希望选择时
+直接按颜色判断：绿色=已激活可用，红色=存在但尚未激活。
+
+- 不改模型目录：远程模型本来就是「服务器启用即注册 provider」，问题只是选择器没有可用性
+  信号，因此这次纯前端着色——按模型目录渲染的 `data-provider-id` / `data-model-id`
+  （官方 README 的样式钩子）注入一条 CSS，不替换 `conversation.input.model.label` 插槽。
+  替换插槽会接管**所有** provider 的标签（插槽一旦有贡献就整体覆盖内置回退），还会顺手弄丢
+  内置模型的 badge，代价远大于收益。
+- 颜色规则：`GET /state` 每 5 秒刷新一次——服务器 `online` 且远端列表含该模型→绿
+  （`--dsw-alias-label-success`），`offline` 或列表里没有该模型→红
+  （`--dsw-alias-label-danger`）；`idle`/`checking` 暂不上色，避免刷新页面时先红一下再变绿。
+- 关闭的服务器、空模型 id 直接跳过；规则用 JSON 转义属性值，模型 id 带点号/特殊字符也安全。
+- 诊断：首次上色与颜色集合变化时上报 `label-colors`，`GET /dsh-remote-model/api/diag`
+  的 client-log 可见 `{models, green, red}`；着色失败记 `error:label-colors`。
+- 测试：`node --check client.js` 通过；`node test/{boot,client,health,reload,naming,smoke,tunnel}.mjs`
+  全部通过；无后端改动，`/state` 结构未变。静态校验规则生成：online+在列表→绿、
+  online 但列表缺该 id→红、offline→红、idle/checking/停用→不上色。
+
+## 0.1.0+21 — 模型名一致性：保存时校验、探测时自动对齐、状态页一键同步
+
+用户反馈（截图）：对话报 `The model \`model-1\` does not exist.`，而远端实际服务的是
+`qwen38`；同一份「名称」在插件里有六七处副本，任何一处改错都只在调用时才炸，报错还
+把责任推给 SSH/端口。
+
+- 根因：`normalizeServer()` 会给空模型 id 造 `model-1` 占位符，`POST /servers` 只检查
+  id 重复而不检查 id 是否存在、是否在远端列表里；改模型 id 的唯一界面（「新增模型」页的
+  模型行）对已存在服务器不可见，于是 `model-1` 永远留在配置里。
+- 保存即校验：空模型 id 直接 400（提示「填远端 /v1/models 里的 id，例如 qwen38」），
+  `model-N` 占位符从源头消失；重名服务器、id 不在远端列表等以 `warnings` 返回并显示为
+  橙色提醒（不再静默保存）。
+- 探测即对齐（`reconcileModelId`）：远端只服务一个模型、而配置里恰好有一个对不上时，
+  自动把配置的 id 改成远端真名（显示名/limits 保留），日志记
+  `renamed model id on <id>: model-1 -> qwen38`；改完立即替换 provider 元数据。
+- 状态页提示 + 一键同步：`GET /state` 每台服务器带 `mismatch: {missing, extra}`，
+  「状态」页和「已有模型」页显示橙色横幅「模型 ID 与远端不一致：配置 X，远端实际提供 Y」，
+  `POST /models/sync`（`apply:false` 为预演）按远端列表改写 id、用端点报告的
+  `max_model_len` 修正上下文长度，并保留显示名/最大输出。
+- 请求容错：服务器只配了一个模型时，残留的旧 id 自动映射到该模型并记日志
+  （`model alias on <id>: old -> new`）；404/`does not exist` 的报错改为
+  「模型名不匹配：请求的「X」在「<label>」端点不存在，远端实际提供：a, b（baseURL）」，
+  不再误报为连接/密码问题。
+- 删除/停用即撤销 provider：此前 `registerAdapter()` 的句柄从不释放，删掉（或停用）服务器后
+  它仍然留在模型选择器里，选中就报「远程模型服务器已被删除」。现在保存时对已删除和已停用的
+  条目调用该句柄（即 registry 的 disposer，会自动 emit `llm/adapters-updated`）、忘记它的
+  加密密码，`GET /state` 的 `providers` 也改为按注册表实际状态返回；重新启用会重新注册。
+- i18n：新增 `modelSync*`、`mismatchLine`、`mismatchHint`、`savedWithWarnings`、
+  `modelAliased`、`removeOk`（zh/en）。
+- 测试：新增 `test/naming.mjs`（假 vLLM：空 id 400、重复 id 400、`model-1` 自动改名并落盘、
+  两模型歧义不自动改 + 预演 + 同步保留显示名与 `max_model_len`、同步后的 404 文案、
+  重名 label 提醒）；`test/smoke.mjs` 新增停用/删除断言（provider 被 dispose、`/state`
+  不再 advertised、重新启用会重新注册、密码被遗忘）；`node test/{smoke,health,tunnel,
+  reload,boot,client,naming}.mjs` 全部通过。
+
+## 0.1.0+20 — 「已有模型」页可重命名服务器与模型显示名
+
+用户反馈：`124 · Qwen3.8-27B-GGUF (Q4_K_XL · llama.cpp)` 这类自动生成的名字太长，
+在对话栏的模型选择器里也不好认。
+
+- 设置页「已有模型」每行在「删除服务器」旁新增「重命名」按钮：弹窗可编辑服务器
+  显示名称 + 每个模型的显示名称（zh/en 文案，空名称就地报错，不提交）。
+- 宿主新增 `POST /dsh-remote-model/api/rename`：只改 `label` / `models[].name`，
+  provider ID、模型 ID 与隧道都不动；保存后 `refreshProviderDisplay()` 用
+  `registerAdapter()` 返回句柄的 `handle.replace()` 刷新注册时快照的
+  `providerInfo()`，并 emit `llm/models-updated`，所以对话栏模型选择器的
+  provider 分组名与模型名立即更新，无需重启。
+- 顺带修复：`POST /servers` 整体保存时，label/models 变化也会触发同一套
+  provider 元数据刷新（此前保存新名字后选择器仍是旧名）。
+- 测试：`test/client.mjs` 新增 4 项重命名断言（打开弹窗/取消/空名校验/POST 载荷与成功提示）；
+  `test/smoke.mjs` 新增 /rename 断言（句柄 replace、模型事件、no-op、404/400、落盘）。
+  `node test/{client,smoke,reload,health,boot,tunnel}.mjs` 全部通过。
+
+## 0.1.0+19 — 侧栏输出速率改从 dsh-context 历史记录读取实测值
+
+用户要求：速率不再手动填写，而是从 dsh-context 插件的历史记录中读取该模型的
+输出速度，显示在右侧边栏。
+
+- 宿主新增 `readModelSpeeds(root?)`（`index.js`）：扫描 dsh-context 的概览缓存
+  `~/.dsh/storages/dsh-context/overview-cache.v3/shard-*.json`，按会话记录的
+  `contextTimeline.model` 聚合 `timing.speedTokens ÷ timing.speedMs`，
+  得到每个模型 id 的实测 tokens/s 与会话数（加权平均）。
+  环境变量 `DSH_REMOTE_MODEL_CONTEXT_STORAGE` 可覆盖目录（测试用）。
+- 速率缓存 60s（`SPEED_TTL_MS`），后台 `setImmediate` 刷新，不阻塞请求；
+  `GET /state` 载荷新增 `modelSpeeds: { [modelId]: { tps, sessions } }`。
+- 侧栏（`client.js`）：模型速率按优先级解析 ——
+  1. 模型手动配置的 `tokensPerSec`（保留，优先级最高）；
+  2. 否则按模型 id（再按显示名）查 dsh-context 历史实测值。
+  模型名悬停提示标明来源：「按手动配置的典型输出速率显示」或
+  「实测速率：来自 dsh-context 历史记录（N 次会话，输出 token ÷ 生成耗时）」。
+- 「新增模型」页「速率(token/s)」列表头悬停提示：留空时侧栏显示 dsh-context
+  历史实测速率。
+- i18n 新键：`speedTipManual`、`speedTipHistory`、`modelSpeedTip`（中/英）。
+- 实测验证（本机真实数据）：`qwen38` 76.1 tps / 5 会话、`deepseek-flash`
+  163.3 tps / 32 会话、`deepseek-v4-pro` 189.1 tps / 6 会话、`qwen4` 29.9 tps / 1 会话。
+- 测试：`test/smoke.mjs` 用临时 dsh-context 分片断言聚合
+  （qwen38 = 306 token ÷ 4s = 76.5 tps，2 会话）；`test/client.mjs` 断言
+  手动值优先（`45 token/s`）与历史值生效（`Qwen4 … 30 token/s`，tooltip 含
+  「dsh-context」与「1 次会话」）。
+- 六项测试（smoke/tunnel/reload/health/client/boot）全部通过。
+- 注意：dsh-context 只记录在 DSH 里实际跑过的模型，因此远程模型需要先被
+  使用过至少一次（该模型在 DSH 请求头里的 model id 与本插件配置的模型 id
+  一致时自动匹配）。
+
+## 0.1.0+18 — 侧栏模型名后显示上下文长度与输出速率
+
+用户要求：侧栏模型名（如 `Qwen3.8-27B`）后面显示该模型允许的上下文长度与典型输出速率，
+格式 `上下文：***K， *** token/s`。
+
+- 模型配置新增可选字段 `tokensPerSec`（典型输出速率，token/s）：
+  - 宿主 `normalizeModel` 接受 `tokensPerSec`（正数保留一位小数，否则 0 = 不显示）。
+  - 「新增模型」页模型表格新增「速率(token/s)」列（可留空）。
+- 侧栏 `renderItem`：每个可用模型名后追加灰字小徽标
+  `上下文：254K， 45 token/s`（`contextKText()` 把 token 数换算成 K/M，如
+  260096→254K；只渲染已配置的部分：无速率则只显示上下文，两者都无则不显示）。
+- i18n 新键：`modelSpeed`、`sidebarCtx`、`sidebarSpeed`、`sidebarMetaSep`（中/英）。
+- 测试：`test/client.mjs` 断言 `Fake Model 上下文：254K`（仅上下文）、
+  `Qwen3.8-27B 上下文：254K， 45 token/s`（上下文+速率）、速率只出现一次、灰字样式。
+- 六项测试（smoke/tunnel/reload/health/client/boot）全部通过。
+
+## 0.1.0+17 — 移除侧栏副标题
+
+用户反馈：「远端服务器与模型状态」副标题属于无用信息，从侧栏移除。
+
+- 删除侧栏「刷新状态」按钮下方的副标题行（`sidebarSubtitle` 中英文键、
+  `styles.sidebarSub` 样式一并清除）。
+- 测试：`test/client.mjs` 回归通过（无副标题断言）。
+- 仅客户端改动，刷新/热重载生效。
+
+## 0.1.0+16 — 侧栏名称与标识之间只留 1 个空格
+
+用户要求：`yw-124-qwen:` 与 `ywwu@192.168.182.124` 之间只留 1 个空格（此前是两个
+flex span 之间的 10px gap）。
+
+- 侧栏卡片首行合并为单个 `cardTitle` span：`名称: 标识`（中间恰好 1 个空格），
+  无标识时只显示 `名称:`；标识 hover 提示保留。
+- 测试：`test/client.mjs` 新增精确断言 `实验室 4090: ywwu@192.168.182.124`（单空格）。
+- 仅客户端改动，刷新/热重载生效。
+
+## 0.1.0+15 — 侧栏连接标识字体与服务器名一致
+
+用户要求：`user@host`（如 `ywwu@192.168.182.124`）的字体改用与服务器名（如 `yw-124-qwen`）
+完全相同的字体，取代 +14 的「加粗 mono chip」方案。
+
+- 侧栏卡片首行：名称 span 与标识 span 现在共用 `styles.cardTitle`
+  （14px / 600 / 默认 UI 字体 / 主文本色），标识保留 hover 提示（连接标识）。
+- 测试：`test/client.mjs` 断言标识 span 的 `fontWeight === 600` 且 `fontSize === 14`。
+- 仅客户端改动，浏览器热重载/刷新生效。
+
+## 0.1.0+14 — 右侧栏细节微调
+
+用户要求：(1) 底部模型列表显示配置的显示名（如 `qwen38-27B`），字体颜色与「隧道」徽标一致，并缩进 2 字符；
+(2) 服务器名后加冒号；(3) 服务器名后的 `user@host` 标识加粗。
+
+- 可用模型列表从等宽小 chip 改为与「隧道」徽标同款的文字（11.5px、加粗、状态色），
+  每项缩进 `2ch`，优先显示服务器里配置的模型显示名（`modelDisplayName()`），未配置名时回退为模型 id。
+- 卡片首行显示名后追加冒号（`yw-124-qwen:`）；`user@host` 标识 chip 加粗（`font-weight: 700`）。
+- 测试：`test/client.mjs` 断言模型显示名（`Fake Model`/`Qwen3.8-27B`）、名称冒号、
+  标识 chip 加粗、模型名徽标字体 + 2ch 缩进；仅客户端改动，刷新页面生效。
+
+## 0.1.0+13 — 右侧栏精简与美化
+
+用户要求：美化右侧边栏，精简文字——(1)「隧道已通」简化为「隧道」，用红/绿表示连通状态；
+(2)「模型可调用 · N 个模型可用」简化为「模型数：N」；(3) 列表列出可用模型。
+
+- 右侧栏每台服务器改为紧凑卡片：
+  - 第一行：显示名 + 等宽标识 chip（`user@host` 或端点主机名）。
+  - 第二行两个徽标：`● 隧道`（直连为 `● 端点`）与 `● 模型数：N`；圆点与文字使用状态色
+    ——绿（`--dsw-alias-label-success`）= 隧道已通/端点在线、红（`--dsw-alias-label-danger`）= 断开/离线、
+    蓝（品牌色）= 连接或检查中、灰 = 未知/已停用。
+  - 第三行：可用模型列表，每个模型一个等宽 chip；没有可用模型时显示「暂无可用模型」。
+- 移除右侧栏里冗长的两层状态胶囊（「隧道已通 / 端点可达 / 模型可调用」）与页脚说明，副标题精简为「远端服务器与模型状态」。
+- 设置页的「状态」页保持不变（仍保留完整两层状态与详情）。
+- 新增 i18n：`sidebarConnTunnel`、`sidebarConnEndpoint`、`sidebarModelCount`、`sidebarNoModels`。
+- 测试：`test/client.mjs` 的右侧栏断言改为校验「隧道 / 端点」徽标、「模型数：1」×2、可用模型
+  chip（`fake-model`、`qwen38`），并断言旧文案不再出现；`client` 测试通过。
+- 仅客户端改动（宿主只提升 `BUILD` 号）；刷新页面即可生效。
+
+## 0.1.0+12 — 设置页重构：状态 / 已有模型 / 新增模型 三个子页
+
+用户要求：设置页拆成 3 个子页——(1) 只显示当前状态、不做任何设置；(2) 已有远程模型，可点「连接」连历史模型；
+(3) 新增远程模型，只设置和测试 1 个新模型。
+
+- 设置页顶部改为三个页签：**状态**、**已有模型**、**新增模型**，默认打开「状态」。
+- 「状态」页只读：概览条（X/Y 台在线 · N 个模型可调用 + 刷新状态）、每台服务器的只读状态卡
+  （名称、标识 chip、provider chip、两层状态、模型 chip、离线错误详情、隧道状态），底部最近日志。
+  不渲染任何输入框、保存或删除按钮。
+- 「已有模型」页：列出已保存服务器（名称 / 标识 / provider / 两层状态 chip），每行一个「连接」按钮
+  （SSH 先建隧道再探测端点；直连直接探测），并保留删除按钮；下方是「历史连接」区块
+  （单条「自动连接」+ 头部「全部自动连接」）。
+- 「新增模型」页：只编辑一台新服务器（显示名、连接方式、SSH 主机/端口/用户/远端端口/密码，
+  或 Base URL/API Key、思考模式/预算、最大输出、温度、模型表），底部「测试连接」与「保存并启用」；
+  测试只验证连通性，保存时把这一台追加到服务器列表并生效，成功后自动切到「已有模型」页。
+- 旧的「保存全部 / 新增服务器 / 单卡编辑」交互被移除（`ServerCard` 拆成只读的 `ServerStatusCard`
+  与单机表单 `NewServerForm`）。
+- 测试：`test/client.mjs` 改为按页签操作：状态页只读断言（无输入框、无保存全部）、页签切换、
+  已有模型页连接按钮触发 `/tunnel`+`/probe`、新增模型页 `/test` 与 `/servers`（只追加 1 台），六测全绿。
+
+## 0.1.0+11 — 历史连接：自动记录成功连接 + 一键自动连接
+
+用户要求：自动记录和保存成功的历史连接，添加按钮，点击可自动检测和连接历史连接。
+
+- 宿主：新增 `history.json`（与 servers.json 同目录，0600，5 秒防抖原子写，最多保留 50 条）。
+  只记录**成功到达模型端点**的连接（`/test` 与自动探测成功时写入）：key、显示名、连接方式、
+  SSH user@host:port 或 direct baseURL、模型列表、首次/最近成功时间、成功次数；**不保存任何密码或 API key**。
+- 宿主：`GET /state` 增加 `history`；新增 `GET /history`；新增 `POST /history/connect`
+  （body `{id?}`：指定 id 重连单条，省略则依次重连全部）。每条按 `serverId`（找不到再按连接特征 key）
+  匹配当前服务器并调用 `probeServer(server, true)` 重新建立隧道/探测端点；
+  服务器已被删除时返回「服务器已从设置中删除，需要重新添加并填写密码」，未知 id 返回 404。
+- 客户端设置页：新增「历史连接」区块（概览条下方）：每条显示 显示名、连接标识、最近成功时间、
+  模型数、状态 chip（已连接 / 未连接 / 服务器已删除）与「自动连接」按钮；区块头有「全部自动连接」。
+  重连成功/失败给出提示并刷新状态；历史为空时提示先「测试连接」。
+- 客户端右侧栏页签：头部新增「自动连接」按钮，一键恢复全部历史连接。
+- 启动时加载 history.json，重启 DSH 后历史仍在。
+- 测试：`test/smoke.mjs` 覆盖 写入/列表/单条重连/全部重连/未知 id 404/落盘不含密钥；
+  新增 `test/boot.mjs` 覆盖重启后加载历史、服务器已删除时的可读错误；
+  `test/client.mjs` 覆盖历史区块渲染与两种按钮的 POST。六测全绿。
+
+## 0.1.0+10 — 右侧栏「远程模型」状态页签
+
+用户要求：在右侧侧边栏增加远程服务器标签，点击后显示远端服务器的情况。
+
+- 客户端通过可选的 `dsh-better-sidebar` 服务（`ctx.betterSidebar.registerTab`）注册只读页签
+  `dsh-remote-model:servers`，标题「远程模型」，图标沿用设置页图标，order 40。
+- 页签内容与设置页共用同一份状态数据（`GET /state`）：每台服务器显示
+  「显示名称 + 连接标识 chip（用户名@IP / 端点 host）」以及两层状态 chip
+  （服务器连通性 + 模型可调用性），顶部有「X/Y 台在线 · N 个模型可调用」式刷新按钮。
+- 页签可见时每 5 秒轮询，`visible === false` 时暂停轮询；配置编辑仍在「设置 → 远程模型」。
+- betterSidebar 是可选依赖：用 `ctx.get('betterSidebar')` + 最多 20 秒短轮询获取，
+  不写进 inject，未安装该插件时设置页不受影响（不会 park）。
+- 测试：`test/client.mjs` 增加 fake betterSidebar，断言页签注册（id/title/icon/component）、
+  可见时渲染两层状态、隐藏时不发 `/state` 请求。
+
+## 0.1.0+9 — 状态可视化 v2：身份 + 连通性 + 模型可调用性
+
+用户要求三个关键状态在面板清晰可视化：(1) username@remote_IP，(2) 远端服务器是否连通，
+(3) 远端模型是否可调用。
+
+- 卡片标题旁新增**连接标识 chip**（等宽字体）：SSH 显示 `ywwu@192.168.182.124`
+  （非 22 端口带 `:port`），direct 显示端点 host（如 `192.168.182.124:8001`）。
+- 状态横幅拆成**两层 chip**，各带彩色圆点：
+  - 第一层「服务器连通」：SSH 看隧道状态（隧道已通/连接中/隧道断开+错误/隧道未建立）；
+    direct 看端点探测（端点可达/不可达+错误/待检查）。
+  - 第二层「模型可调用」：`模型可调用 · N 个模型可用` / `模型不可调用` + 具体错误 /
+    `检查模型中…` / 待检查。
+  - 右侧保留「最近检查 HH:mm:ss」。
+- 两层独立显示：例如 SSH 隧道已通但 vLLM 挂了，会同时显示「隧道已通」+
+  「模型不可调用: vLLM 未响应」，一眼定位问题层。
+- 测试：`test/client.mjs` 增加第二台 SSH 服务器（ywwu@192.168.182.124）用例，
+  断言身份 chip、两层 chip、以及「隧道通但模型不可调用」的分层显示。
+
+## 0.1.0+8 — 设置页状态化（GUI 迭代）
+
+目标：远端模型可调用时，设置页一眼可见「激活/可调用」状态（用户反馈 m00942）。
+
+- 宿主新增健康探测引擎：每 20 秒后台探测一次每台已启用服务器（`GET /v1/models`，
+  12 秒超时）；保存服务器、保存密码、手动刷新、SSH 隧道断开时立即重探。
+  结果（online/offline/checking、错误信息、远端模型列表、耗时、检查时间）通过
+  `GET /state` 的 `health` 字段下发。
+- 新增 `POST /api/probe`（`{id?}`）：强制刷新单台或全部服务器状态。
+- 客户端每 5 秒轮询一次状态，每台服务器卡片顶部新增状态横幅：
+  - 绿色「在线 · 可调用」+「N 个模型可用」+ 最近检查时间
+  - 橙色脉动「检查中…」、红色「离线」+ 具体错误（如 `fetch failed: ECONNREFUSED`）
+  - 未设置 SSH 密码 / 待检查等灰色提示
+- 模型 chips：每个已登记模型显示绿点（远端检测到）或灰点「（未检测到）」；
+  远端返回了未登记的模型时额外提示「远端另有未登记模型：…」——
+  一眼看出 id 是否和 `--served-model-name` 对得上。
+- 页面顶部汇总条：`X/Y 台在线 · N 个模型可调用`，旁边「刷新状态」按钮。
+- 兼容旧宿主：没有 `health` 字段时回退到隧道状态显示，不会白屏。
+- 测试：`test/client.mjs` 增加在线横幅/离线横幅/刷新按钮断言；新增 `test/health.mjs`
+  离线验证探测引擎（上线、离线翻转、强制探测、无密码 SSH 的干净错误）。
+
+## 0.1.0+7 — 修复「设置页看不到远程模型」
+
+- 第二个根因：客户端 bundle 必须通过 `package.json` 的 `dsh.client.inject` 声明
+  依赖的宿主模块（client UI 组件/slots），宿主才会组合加载；补上后设置页出现
+  「远程模型」分组。
+- 新增 `GET /api/diag` 诊断路由与客户端加载埋点（`POST /api/client-log`），
+  用于区分「没注册 / 加载失败 / 渲染失败」三种静默失败。
+
+## 0.1.0+6 — 修复宿主不组合客户端 bundle
+
+- 根因：bundle 的 `package.json` exports 里漏了 `"./package.json": "./package.json"`
+  条目，宿主静默跳过客户端组合（对照 dsh-plugin-remote-ssh 发现）。补上后生效。
+
+## 0.1.0+5 及以前 — 初始实现
+
+- 设置页 CRUD（SSH/direct 两种连接、多服务器多模型）、`ssh2` 进程内隧道 +
+  断线 4 秒重连、每台服务器一个 `remote-<ID>` provider、AES-256-GCM 密码加密、
+  测试连接、插件日志、`test/` 离线冒烟（client/smoke/tunnel/reload）。

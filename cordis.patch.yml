@@ -1,0 +1,7 @@
+# Bundle layer for dsh-remote-model.
+# The row is what the Settings page edits indirectly: servers live in the
+# plugin's own store (~/.dsh-remote-model/servers.json), so saving does not
+# restart the plugin and every provider stays live.
+- insert:
+    - id: dsh-remote-model
+      name: dsh-remote-model

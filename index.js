@@ -1,0 +1,1750 @@
+/**
+ * dsh-remote-model — host half.
+ *
+ * A general-purpose remote-model provider for DSH. Unlike dsh-plugin-qwen38 it
+ * does NOT depend on the operator's passwordless SSH setup: every remote server
+ * is described in the plugin's own settings page (host, SSH port, user,
+ * password, remote model port or direct base URL) and the plugin keeps the
+ * connection itself.
+ *
+ * - One provider route per server: `remote-<id>`, each exposing that server's
+ *   configured models. Several servers (and several models per server) can be
+ *   used at the same time; adapters read the live server store, so edits in the
+ *   settings page take effect without restarting DSH.
+ * - SSH mode authenticates with password (ssh2) and builds a per-server
+ *   loopback forward to the model port; direct mode talks to a reachable HTTP
+ *   base URL instead.
+ * - Passwords are stored AES-256-GCM encrypted in ~/.dsh-remote-model, never in
+ *   the DSH profile config and never sent back to the browser.
+ *
+ * @module dsh-remote-model
+ */
+import ssh2 from 'ssh2'
+import net from 'node:net'
+import crypto from 'node:crypto'
+import os from 'node:os'
+import path from 'node:path'
+import fsp from 'node:fs/promises'
+import { readdirSync, readFileSync } from 'node:fs'
+
+const { Client } = ssh2
+
+export const name = 'dsh-remote-model'
+export const inject = ['llm', 'webServer']
+
+const ROUTE_PREFIX = '/dsh-remote-model/api'
+const PROVIDER_PREFIX = 'remote-'
+const USER_AGENT = 'dsh-remote-model/0.1.0'
+const BUILD = '0.1.0+21'
+const MAX_BODY_BYTES = 4 * 1024 * 1024
+
+/* ------------------------------------------------------------------ paths */
+
+let dataDir = path.join(os.homedir(), '.dsh-remote-model')
+const serversFile = () => path.join(dataDir, 'servers.json')
+const secretsFile = () => path.join(dataDir, 'secrets.json')
+const keyFile = () => path.join(dataDir, 'key.bin')
+const logFile = () => path.join(dataDir, 'dsh-remote-model.log')
+
+async function ensureDir() {
+  await fsp.mkdir(dataDir, { recursive: true, mode: 0o700 })
+}
+
+/** Append one line to the plugin log (best effort; never throws). */
+function logEvent(...parts) {
+  const line = new Date().toISOString() + ' ' + parts.map(part => {
+    if (typeof part === 'string') return part
+    if (part instanceof Error) return part.stack ?? part.message
+    try { return JSON.stringify(part) } catch { return String(part) }
+  }).join(' ') + '\n'
+  fsp.appendFile(logFile(), line).catch(() => {})
+}
+
+/** In-memory tail so the settings page can show recent diagnostics. */
+const logRing = []
+function logBoth(...parts) {
+  logRing.push({ at: Date.now(), text: parts.join(' ') })
+  if (logRing.length > 200) logRing.shift()
+  logEvent(...parts)
+}
+
+/**
+ * Traces reported by the browser half. The desktop shell owns the client
+ * module loader, so a client bundle that fails to register is otherwise
+ * invisible from the host; these entries make each stage observable through
+ * GET /diag after a window reload.
+ */
+const clientLog = []
+function recordClientStage(entry) {
+  clientLog.push({ at: Date.now(), ...entry })
+  if (clientLog.length > 100) clientLog.shift()
+  logBoth('client ' + (entry.stage ?? '?') + ': ' + JSON.stringify(entry.detail ?? null))
+}
+
+/* ------------------------------------------------------- secrets (AES-GCM) */
+
+let keyCache = null
+let secretsCache = null
+
+async function loadKey() {
+  if (keyCache !== null) return keyCache
+  await ensureDir()
+  try {
+    const raw = await fsp.readFile(keyFile())
+    if (raw.length === 32) { keyCache = raw; return keyCache }
+  } catch { /* first run */ }
+  const key = crypto.randomBytes(32)
+  await fsp.writeFile(keyFile(), key, { mode: 0o600 })
+  keyCache = key
+  return key
+}
+
+async function loadSecrets() {
+  if (secretsCache !== null) return secretsCache
+  try {
+    const raw = await fsp.readFile(secretsFile(), 'utf8')
+    secretsCache = JSON.parse(raw)
+  } catch {
+    secretsCache = {}
+  }
+  if (secretsCache === null || typeof secretsCache !== 'object') secretsCache = {}
+  return secretsCache
+}
+
+async function persistSecrets() {
+  await ensureDir()
+  const tmp = secretsFile() + '.tmp'
+  await fsp.writeFile(tmp, JSON.stringify(secretsCache ?? {}, null, 2), { mode: 0o600 })
+  await fsp.rename(tmp, secretsFile())
+}
+
+async function setPassword(id, password) {
+  const secrets = await loadSecrets()
+  if (typeof password !== 'string' || password === '') {
+    delete secrets[id]
+    await persistSecrets()
+    return false
+  }
+  const key = await loadKey()
+  const iv = crypto.randomBytes(12)
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv)
+  const ct = Buffer.concat([cipher.update(password, 'utf8'), cipher.final()])
+  secrets[id] = {
+    iv: iv.toString('base64'),
+    tag: cipher.getAuthTag().toString('base64'),
+    ct: ct.toString('base64'),
+  }
+  await persistSecrets()
+  return true
+}
+
+async function getPassword(id) {
+  const secrets = await loadSecrets()
+  const record = secrets[id]
+  if (!record || typeof record !== 'object') return ''
+  try {
+    const key = await loadKey()
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(record.iv, 'base64'))
+    decipher.setAuthTag(Buffer.from(record.tag, 'base64'))
+    return Buffer.concat([decipher.update(Buffer.from(record.ct, 'base64')), decipher.final()]).toString('utf8')
+  } catch (error) {
+    logEvent('decrypt failed for ' + id + ': ' + error.message)
+    return ''
+  }
+}
+
+async function hasPassword(id) {
+  const secrets = await loadSecrets()
+  return secrets[id] !== undefined
+}
+
+/* ---------------------------------------------------------- server config */
+
+const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/
+
+function normalizeModel(raw, index) {
+  const id = typeof raw?.id === 'string' && raw.id.trim() !== '' ? raw.id.trim() : 'model-' + (index + 1)
+  const maxTokens = Number(raw?.maxTokens)
+  const contextWindow = Number(raw?.contextWindow)
+  const tokensPerSec = Number(raw?.tokensPerSec)
+  return {
+    id,
+    name: typeof raw?.name === 'string' && raw.name.trim() !== '' ? raw.name.trim() : id,
+    contextWindow: Number.isFinite(contextWindow) && contextWindow > 0 ? Math.round(contextWindow) : 131072,
+    maxTokens: Number.isFinite(maxTokens) && maxTokens > 0 ? Math.round(maxTokens) : 32768,
+    tokensPerSec: Number.isFinite(tokensPerSec) && tokensPerSec > 0 ? Math.round(tokensPerSec * 10) / 10 : 0,
+  }
+}
+
+function normalizeServer(raw, index) {
+  // Keep a user-supplied ID verbatim so validateServers can reject it; only a
+  // missing ID gets a placeholder.
+  const id = typeof raw?.id === 'string' && raw.id.trim() !== ''
+    ? raw.id.trim()
+    : 'server-' + (index + 1)
+  const connection = raw?.connection === 'direct' ? 'direct' : 'ssh'
+  const sshPort = Number(raw?.sshPort)
+  const remotePort = Number(raw?.remotePort)
+  const maxTokens = Number(raw?.maxTokens)
+  const thinkingBudget = Number(raw?.thinkingBudget)
+  const temperature = Number(raw?.temperature)
+  const models = Array.isArray(raw?.models) && raw.models.length > 0
+    ? raw.models.map(normalizeModel)
+    : [normalizeModel({ id: 'default', name: 'Remote model' }, 0)]
+  return {
+    id,
+    label: typeof raw?.label === 'string' && raw.label.trim() !== '' ? raw.label.trim() : id,
+    enabled: raw?.enabled !== false,
+    connection,
+    sshHost: typeof raw?.sshHost === 'string' ? raw.sshHost.trim() : '',
+    sshPort: Number.isFinite(sshPort) && sshPort > 0 ? Math.round(sshPort) : 22,
+    sshUser: typeof raw?.sshUser === 'string' ? raw.sshUser.trim() : '',
+    remoteHost: typeof raw?.remoteHost === 'string' && raw.remoteHost.trim() !== '' ? raw.remoteHost.trim() : '127.0.0.1',
+    remotePort: Number.isFinite(remotePort) && remotePort > 0 ? Math.round(remotePort) : 8001,
+    remoteBaseURL: typeof raw?.remoteBaseURL === 'string' ? raw.remoteBaseURL.trim() : '',
+    apiKey: typeof raw?.apiKey === 'string' ? raw.apiKey : '',
+    thinkingMode: raw?.thinkingMode === 'disabled' ? 'disabled' : raw?.thinkingMode === 'enabled' ? 'enabled' : 'auto',
+    thinkingBudget: Number.isFinite(thinkingBudget) && thinkingBudget >= 1024 ? Math.round(thinkingBudget) : 8192,
+    maxTokens: Number.isFinite(maxTokens) && maxTokens > 0 ? Math.round(maxTokens) : models[0].maxTokens,
+    temperature: Number.isFinite(temperature) && temperature >= 0 ? temperature : undefined,
+    systemSuffix: typeof raw?.systemSuffix === 'string' ? raw.systemSuffix : '',
+    models,
+  }
+}
+
+function validateServers(servers) {
+  const errors = []
+  if (!Array.isArray(servers)) return ['servers 必须是数组']
+  const seen = new Set()
+  servers.forEach((server, index) => {
+    const where = '第 ' + (index + 1) + ' 个服务器'
+    if (!ID_PATTERN.test(server.id)) {
+      errors.push(where + '：ID 只能用小写字母、数字和减号，且以字母或数字开头（保存后 provider 为 remote-<ID>）')
+    } else if (seen.has(server.id)) {
+      errors.push(where + '：ID「' + server.id + '」重复')
+    } else {
+      seen.add(server.id)
+    }
+    if (server.enabled !== false) {
+      if (server.connection === 'ssh') {
+        if (server.sshHost === '') errors.push(where + '：SSH 主机不能为空')
+        if (server.sshUser === '') errors.push(where + '：SSH 用户名不能为空')
+        if (!(server.remotePort > 0 && server.remotePort < 65536)) errors.push(where + '：远端模型端口无效')
+      } else if (!/^https?:\/\//i.test(server.remoteBaseURL)) {
+        errors.push(where + '：直连模式需要填写 http(s):// 开头的 Base URL')
+      }
+    }
+    if (server.models.length === 0) errors.push(where + '：至少配置一个模型')
+    const modelIds = new Set()
+    for (const model of server.models) {
+      if (model.id.trim() === '') {
+        errors.push(where + '：模型 ID 不能为空（填远端 /v1/models 里的 id，例如 qwen38）')
+      } else if (modelIds.has(model.id)) {
+        errors.push(where + '：模型 ID「' + model.id + '」重复')
+      } else {
+        modelIds.add(model.id)
+      }
+    }
+  })
+  return errors
+}
+
+/**
+ * Model ids that came in blank. normalizeModel() would otherwise invent a
+ * `model-N` placeholder, which then reaches the endpoint verbatim and fails
+ * there with a 404 that looks like a network problem. Checked on the raw
+ * request body, before normalization, so the save is refused instead.
+ */
+function blankModelIds(rawServers) {
+  const errors = []
+  if (!Array.isArray(rawServers)) return errors
+  rawServers.forEach((raw, index) => {
+    const label = typeof raw?.label === 'string' && raw.label.trim() !== ''
+      ? raw.label.trim()
+      : '第 ' + (index + 1) + ' 个服务器'
+    const models = Array.isArray(raw?.models) ? raw.models : []
+    models.forEach((model, position) => {
+      if (typeof model?.id !== 'string' || model.id.trim() === '') {
+        errors.push(label + '：第 ' + (position + 1) + ' 个模型缺少模型 ID（填远端 /v1/models 里的 id，例如 qwen38）')
+      }
+    })
+  })
+  return errors
+}
+
+const store = { servers: [] }
+
+async function loadStore() {
+  try {
+    const raw = await fsp.readFile(serversFile(), 'utf8')
+    const parsed = JSON.parse(raw)
+    const list = Array.isArray(parsed?.servers) ? parsed.servers : []
+    store.servers = list.map(normalizeServer)
+    logBoth('loaded ' + store.servers.length + ' server(s)')
+  } catch (error) {
+    if (error && error.code !== 'ENOENT') logBoth('load servers failed: ' + (error.message ?? error))
+    store.servers = []
+  }
+}
+
+async function persistStore(servers) {
+  await ensureDir()
+  const tmp = serversFile() + '.tmp'
+  await fsp.writeFile(tmp, JSON.stringify({ version: 1, servers }, null, 2), { mode: 0o600 })
+  await fsp.rename(tmp, serversFile())
+}
+
+function findServer(id) {
+  return store.servers.find(server => server.id === id)
+}
+
+/* ---------------------------------------------------------------- tunnels */
+
+/** id -> { status, baseURL, error, since, client, forward, promise } */
+const tunnels = new Map()
+/** id -> timeout handle for a reconnect attempt. */
+const reconnectTimers = new Map()
+
+/* ------------------------------------------------- health (GUI status) */
+
+/**
+ * Per-server availability snapshot for the settings UI: whether the model
+ * endpoint answers and which models it currently lists. `state` is one of
+ * 'idle' (never probed / disabled), 'checking', 'online', 'offline'.
+ */
+const health = new Map()
+const probing = new Map()
+let probeTimer = null
+const PROBE_INTERVAL_MS = 20000
+
+function healthView(id) {
+  return health.get(id) ?? {
+    state: 'idle', error: null, models: [], meta: {}, checkedAt: null, latencyMs: null, reconciled: null,
+  }
+}
+
+function setHealth(id, patch) {
+  const next = { ...healthView(id), ...patch }
+  health.set(id, next)
+  return next
+}
+
+/**
+ * The one comparison that matters: which configured model ids the endpoint
+ * does not serve (`missing`), and which served ids no configured model covers
+ * (`extra`). `null` means "in agreement" or "nothing to compare against yet".
+ */
+function mismatchOf(server, served) {
+  const list = Array.isArray(served) ? served : []
+  if (list.length === 0) return null
+  const configured = server.models.map(model => model.id)
+  const missing = configured.filter(id => !list.includes(id))
+  const extra = list.filter(id => !configured.includes(id))
+  return missing.length === 0 && extra.length === 0 ? null : { missing, extra }
+}
+
+/**
+ * Things a save should say out loud but must not refuse: an id the endpoint
+ * provably does not serve, and two servers answering to the same display name
+ * (the model picker then shows two identical entries, neither identifiable).
+ */
+function saveWarnings(servers) {
+  const warnings = []
+  const labels = new Map()
+  for (const server of servers) {
+    if (server.enabled === false) continue
+    const label = server.label || server.id
+    const sharing = labels.get(server.label) ?? []
+    sharing.push(server.id)
+    labels.set(server.label, sharing)
+    const entry = healthView(server.id)
+    const mismatch = mismatchOf(server, entry.models)
+    if (mismatch !== null && mismatch.missing.length > 0) {
+      warnings.push('「' + label + '」的模型 ID '
+        + mismatch.missing.map(id => '「' + id + '」').join('、')
+        + ' 不在远端列表里（远端只有：' + entry.models.join('、')
+        + '），调用会失败；状态页可一键同步。')
+    }
+  }
+  for (const [label, ids] of labels) {
+    if (ids.length > 1) {
+      warnings.push('显示名称「' + label + '」被 ' + ids.length + ' 台服务器共用（' + ids.join('、')
+        + '），模型选择器里无法区分这几台。')
+    }
+  }
+  return warnings
+}
+
+/**
+ * Collapse the common single-model drift right after a successful probe: the
+ * endpoint serves exactly one model and exactly one configured id is missing,
+ * so the configured id is provably the stale name of the served one. Rewrite
+ * it (the display name and limits travel along) and persist. Anything more
+ * ambiguous is left to POST /models/sync, which the UI offers explicitly.
+ */
+async function reconcileModelId(server, served) {
+  if (!Array.isArray(served) || served.length === 0) return null
+  const configured = server.models.map(model => model.id)
+  const missing = configured.filter(id => !served.includes(id))
+  const extra = served.filter(id => !configured.includes(id))
+  if (missing.length !== 1 || extra.length !== 1) return null
+  const from = missing[0]
+  const to = extra[0]
+  const models = server.models.map(model => (model.id === from ? { ...model, id: to } : { ...model }))
+  const next = { ...server, models }
+  store.servers = store.servers.map(candidate => (candidate.id === server.id ? next : candidate))
+  server.models = models
+  try {
+    await persistStore(store.servers)
+  } catch (error) {
+    logBoth('persist renamed model id on ' + server.id + ' failed: ' + (error?.message ?? error))
+  }
+  refreshProviderDisplay(server.id)
+  logBoth('renamed model id on ' + server.id + ': ' + from + ' -> ' + to + ' (matched to the endpoint /v1/models)')
+  return { from, to, at: Date.now() }
+}
+
+/**
+ * Rebuild one server's model list from what the endpoint actually serves.
+ * Configured entries keep their display name, context window and token limits;
+ * only ids are replaced (in order, for entries the endpoint no longer serves).
+ * Served models nobody configured are appended. `max_model_len` reported by the
+ * endpoint overwrites the context window, because that number is a fact.
+ */
+function planModelSync(server, served, meta) {
+  const facts = meta ?? {}
+  const configuredIds = server.models.map(model => model.id)
+  const unclaimed = served.filter(id => !configuredIds.includes(id))
+  let cursor = 0
+  const models = server.models.map(model => {
+    const limit = Number(facts[model.id]?.maxModelLen)
+    const contextWindow = Number.isFinite(limit) && limit > 0 ? Math.round(limit) : model.contextWindow
+    if (served.includes(model.id)) return { ...model, contextWindow }
+    const replacement = unclaimed[cursor]
+    if (replacement === undefined) return { ...model, contextWindow }
+    cursor += 1
+    const nextLimit = Number(facts[replacement]?.maxModelLen)
+    return {
+      ...model,
+      id: replacement,
+      contextWindow: Number.isFinite(nextLimit) && nextLimit > 0 ? Math.round(nextLimit) : contextWindow,
+    }
+  })
+  for (const id of served) {
+    if (models.some(model => model.id === id)) continue
+    const limit = Number(facts[id]?.maxModelLen)
+    models.push({
+      id,
+      name: id,
+      contextWindow: Number.isFinite(limit) && limit > 0 ? Math.round(limit) : 131072,
+      maxTokens: 32768,
+      tokensPerSec: 0,
+    })
+  }
+  const changes = []
+  server.models.forEach((model, index) => {
+    const after = models[index]
+    if (after === undefined) return
+    if (after.id !== model.id) changes.push(model.id + ' -> ' + after.id)
+    if (after.contextWindow !== model.contextWindow) {
+      changes.push(after.id + ' 上下文 ' + model.contextWindow + ' -> ' + after.contextWindow)
+    }
+  })
+  const beforeCount = server.models.length
+  for (const model of models.slice(beforeCount)) changes.push('新增 ' + model.id)
+  return { models, changes }
+}
+
+/** Ask the model endpoint for its /models list through the tunnel (or direct). */
+async function probeServer(server, force = false) {
+  if (!force && probing.has(server.id)) return probing.get(server.id)
+  const run = (async () => {
+    if (server.enabled === false) {
+      return setHealth(server.id, { state: 'idle', error: null })
+    }
+    setHealth(server.id, { state: 'checking', error: null })
+    const started = Date.now()
+    try {
+      let baseURL
+      if (server.connection === 'ssh') {
+        if ((await getPassword(server.id)) === '') throw new Error('SSH 密码未设置')
+        baseURL = await ensureTunnel(server)
+      } else {
+        if (typeof server.remoteBaseURL !== 'string' || !/^https?:\/\//i.test(server.remoteBaseURL)) {
+          throw new Error('Base URL 无效')
+        }
+        baseURL = server.remoteBaseURL.replace(/\/+$/, '')
+      }
+      const response = await fetch(baseURL + '/models', {
+        headers: { 'x-api-key': server.apiKey || 'local', 'anthropic-version': '2023-06-01' },
+        signal: AbortSignal.timeout(12000),
+      })
+      if (!response.ok) throw new Error('模型端点返回 HTTP ' + response.status)
+      const payload = await response.json().catch(() => null)
+      const meta = {}
+      const models = []
+      if (Array.isArray(payload?.data)) {
+        for (const item of payload.data) {
+          const id = String(item?.id ?? '')
+          if (id === '') continue
+          models.push(id)
+          const limit = Number(item?.max_model_len ?? item?.maxModelLen ?? item?.context_length)
+          meta[id] = {
+            maxModelLen: Number.isFinite(limit) && limit > 0 ? Math.round(limit) : 0,
+            root: typeof item?.root === 'string' ? item.root : '',
+          }
+        }
+      }
+      recordHistory(server, models)
+      const reconciled = await reconcileModelId(server, models).catch(error => {
+        logBoth('reconcile model id on ' + server.id + ' failed: ' + (error?.message ?? error))
+        return null
+      })
+      return setHealth(server.id, {
+        state: 'online', error: null, models, meta, reconciled,
+        checkedAt: Date.now(), latencyMs: Date.now() - started,
+      })
+    } catch (error) {
+      return setHealth(server.id, {
+        state: 'offline', error: error?.message ?? String(error),
+        checkedAt: Date.now(), latencyMs: Date.now() - started,
+      })
+    }
+  })().finally(() => probing.delete(server.id))
+  probing.set(server.id, run)
+  return run
+}
+
+async function probeAll(force = false) {
+  await Promise.allSettled(store.servers.map(server => probeServer(server, force)))
+  return Object.fromEntries(store.servers.map(server => [server.id, healthView(server.id)]))
+}
+
+function startProber(intervalMs) {
+  stopProber()
+  const ms = Number.isFinite(intervalMs) && intervalMs >= 1000 ? intervalMs : PROBE_INTERVAL_MS
+  probeTimer = setInterval(() => {
+    for (const server of store.servers) probeServer(server).catch(() => {})
+  }, ms)
+  if (typeof probeTimer.unref === 'function') probeTimer.unref()
+}
+
+function stopProber() {
+  if (probeTimer !== null) { clearInterval(probeTimer); probeTimer = null }
+}
+
+/* ------------------------------------------- successful connection history */
+
+/**
+ * Newest-first log of connections that actually reached the model endpoint.
+ * Credentials are deliberately absent: an entry stores addressing data only,
+ * so reconnecting still needs the saved secret (or a fresh password). Writes
+ * are debounced and the list is capped; it lives next to servers.json.
+ */
+const history = []
+const HISTORY_MAX = 50
+let historyPersistDelayMs = 5000
+const historyFile = () => path.join(dataDir, 'history.json')
+let historyPersistTimer = null
+
+function historyKey(server) {
+  if (server.connection === 'ssh') {
+    return ['ssh', server.sshHost, server.sshPort, server.sshUser, server.remotePort].join('|')
+  }
+  return ['direct', String(server.remoteBaseURL ?? '').replace(/\/+$/, '')].join('|')
+}
+
+function historyView() {
+  return history.map(entry => ({ ...entry }))
+}
+
+async function loadHistory() {
+  try {
+    const raw = await fsp.readFile(historyFile(), 'utf8')
+    const parsed = JSON.parse(raw)
+    history.length = 0
+    for (const entry of Array.isArray(parsed?.history) ? parsed.history : []) {
+      if (entry !== null && typeof entry === 'object' && typeof entry.key === 'string') history.push(entry)
+    }
+    logBoth('loaded ' + history.length + ' history entr(ies)')
+  } catch (error) {
+    if (error && error.code !== 'ENOENT') logBoth('load history failed: ' + (error.message ?? error))
+  }
+}
+
+async function persistHistory() {
+  historyPersistTimer = null
+  try {
+    await ensureDir()
+    const tmp = historyFile() + '.tmp'
+    await fsp.writeFile(tmp, JSON.stringify({ version: 1, history }, null, 2), { mode: 0o600 })
+    await fsp.rename(tmp, historyFile())
+  } catch (error) {
+    logBoth('persist history failed: ' + (error.message ?? error))
+  }
+}
+
+function scheduleHistoryPersist() {
+  if (historyPersistTimer !== null) return
+  historyPersistTimer = setTimeout(() => { persistHistory().catch(() => {}) }, historyPersistDelayMs)
+  if (typeof historyPersistTimer.unref === 'function') historyPersistTimer.unref()
+}
+
+function recordHistory(server, models) {
+  const key = historyKey(server)
+  const now = Date.now()
+  const modelIds = Array.isArray(models) ? models.map(String) : []
+  const index = history.findIndex(entry => entry.key === key)
+  const entry = index >= 0 ? history.splice(index, 1)[0] : { key, firstOkAt: now, okCount: 0, models: [] }
+  entry.serverId = server.id
+  entry.label = server.label || server.id
+  entry.connection = server.connection
+  entry.sshHost = server.sshHost ?? ''
+  entry.sshPort = server.sshPort ?? 22
+  entry.sshUser = server.sshUser ?? ''
+  entry.remotePort = server.remotePort ?? 8001
+  entry.remoteBaseURL = server.remoteBaseURL ?? ''
+  entry.lastOkAt = now
+  entry.okCount = Number(entry.okCount ?? 0) + 1
+  if (modelIds.length > 0) entry.models = modelIds
+  history.unshift(entry)
+  while (history.length > HISTORY_MAX) history.pop()
+  scheduleHistoryPersist()
+  return entry
+}
+
+function tunnelView(id) {
+  const state = tunnels.get(id)
+  if (!state) return { status: 'idle' }
+  return {
+    status: state.status,
+    baseURL: state.baseURL ?? null,
+    error: state.error ?? null,
+    since: state.since ?? null,
+  }
+}
+
+function teardownTunnel(id, reason) {
+  const state = tunnels.get(id)
+  tunnels.delete(id)
+  if (state) {
+    try { state.forward?.close() } catch { /* already closed */ }
+    try { state.client?.end() } catch { /* already gone */ }
+  }
+  if (reason) logBoth('tunnel ' + id + ' closed: ' + reason)
+}
+
+function closeTunnel(id) {
+  const timer = reconnectTimers.get(id)
+  if (timer !== undefined) { clearTimeout(timer); reconnectTimers.delete(id) }
+  teardownTunnel(id, 'requested')
+}
+
+function closeAllTunnels() {
+  for (const id of Array.from(tunnels.keys())) closeTunnel(id)
+  for (const timer of reconnectTimers.values()) clearTimeout(timer)
+  reconnectTimers.clear()
+}
+
+function scheduleReconnect(server) {
+  if (reconnectTimers.has(server.id)) return
+  if (findServer(server.id) === undefined) return
+  const delay = 4000
+  const timer = setTimeout(() => {
+    reconnectTimers.delete(server.id)
+    const current = findServer(server.id)
+    if (current === undefined || current.enabled === false || current.connection !== 'ssh') return
+    ensureTunnel(current).catch(error => logBoth('reconnect ' + server.id + ' failed: ' + error.message))
+  }, delay)
+  if (typeof timer.unref === 'function') timer.unref()
+  reconnectTimers.set(server.id, timer)
+}
+
+/** Open the SSH connection + loopback forward for one server. */
+async function openTunnel(server) {
+  const password = await getPassword(server.id)
+  if (password === '') {
+    throw new Error('服务器「' + server.label + '」还没有保存 SSH 密码，请在上方设置页填写并保存')
+  }
+  const client = new Client()
+  await new Promise((resolve, reject) => {
+    let settled = false
+    const fail = (error) => { if (!settled) { settled = true; reject(error) } }
+    client.once('ready', () => { if (!settled) { settled = true; resolve() } })
+    client.once('error', error => fail(new Error('SSH 连接失败：' + (error.message ?? error))))
+    try {
+      client.connect({
+        host: server.sshHost,
+        port: server.sshPort,
+        username: server.sshUser,
+        password,
+        readyTimeout: 20000,
+        keepaliveInterval: 15000,
+        keepaliveCountMax: 3,
+        tryKeyboard: false,
+      })
+    } catch (error) {
+      fail(new Error('SSH 连接失败：' + (error.message ?? error)))
+    }
+  })
+  logBoth('ssh ready ' + server.id + ' -> ' + server.sshHost + ':' + server.sshPort)
+
+  const forward = net.createServer(socket => {
+    socket.on('error', () => { /* client went away */ })
+    client.forwardOut('127.0.0.1', 0, server.remoteHost, server.remotePort, (error, stream) => {
+      if (error) {
+        socket.destroy()
+        return
+      }
+      stream.on('error', () => socket.destroy())
+      socket.pipe(stream).pipe(socket)
+    })
+  })
+  await new Promise((resolve, reject) => {
+    forward.once('error', reject)
+    forward.listen(0, '127.0.0.1', resolve)
+  })
+  const port = forward.address().port
+  const state = {
+    status: 'ready',
+    baseURL: 'http://127.0.0.1:' + port + '/v1',
+    error: null,
+    since: Date.now(),
+    client,
+    forward,
+  }
+  tunnels.set(server.id, state)
+
+  const drop = (reason) => {
+    const current = tunnels.get(server.id)
+    if (current !== state) return
+    tunnels.delete(server.id)
+    try { forward.close() } catch { /* already closed */ }
+    logBoth('tunnel ' + server.id + ' dropped: ' + reason)
+    const latest = findServer(server.id)
+    tunnels.set(server.id, { status: 'error', error: reason, since: Date.now() })
+    setHealth(server.id, { state: 'offline', error: reason, checkedAt: Date.now() })
+    if (latest !== undefined) scheduleReconnect(latest)
+  }
+  client.on('close', () => drop('ssh connection closed'))
+  client.on('error', error => drop('ssh error: ' + (error.message ?? error)))
+
+  return state.baseURL
+}
+
+/** Ensure the tunnel is up and return the base URL for this server. */
+async function ensureTunnel(server) {
+  const existing = tunnels.get(server.id)
+  if (existing?.status === 'ready' && typeof existing.baseURL === 'string') return existing.baseURL
+  if (existing?.promise !== undefined) return existing.promise
+  tunnels.set(server.id, { status: 'connecting', since: Date.now() })
+  const promise = openTunnel(server).catch(error => {
+    tunnels.set(server.id, { status: 'error', error: error.message ?? String(error), since: Date.now() })
+    throw error
+  }).finally(() => {
+    const current = tunnels.get(server.id)
+    if (current?.promise !== undefined) delete current.promise
+  })
+  const current = tunnels.get(server.id)
+  if (current) current.promise = promise
+  return promise
+}
+
+/** Base URL of a server's Anthropic-compatible endpoint (tunnel or direct). */
+async function baseURLOf(server) {
+  if (server.connection === 'direct') {
+    if (!/^https?:\/\//i.test(server.remoteBaseURL)) {
+      throw new Error('服务器「' + server.label + '」的 Base URL 无效')
+    }
+    return server.remoteBaseURL.replace(/\/+$/, '')
+  }
+  return ensureTunnel(server)
+}
+
+/* ------------------------------------------------------ Anthropic protocol */
+
+function blocksToText(blocks) {
+  if (!Array.isArray(blocks)) return ''
+  return blocks.map(block => {
+    if (!block || typeof block !== 'object') return ''
+    if (block.type === 'text') return block.text ?? ''
+    if (block.type === 'reasoning') return ''
+    if (block.type === 'image') return '[image]'
+    if (block.type === 'file') return '[file]'
+    return ''
+  }).filter(Boolean).join('\n')
+}
+
+function safeJson(text, fallback) {
+  if (typeof text !== 'string' || text.trim() === '') return fallback
+  try { return JSON.parse(text) } catch { return fallback }
+}
+
+function pushMessage(list, role, content) {
+  if (content.length === 0) return
+  const last = list[list.length - 1]
+  if (last && last.role === role) last.content.push(...content)
+  else list.push({ role, content })
+}
+
+function buildMessages(options) {
+  const messages = []
+  for (const message of options.messages ?? []) {
+    if (!message || typeof message !== 'object') continue
+    if (message.role === 'system') continue
+    if (message.role === 'developer') continue
+    if (message.role === 'tool') {
+      pushMessage(messages, 'user', [{
+        type: 'tool_result',
+        tool_use_id: String(message.toolCallId ?? ''),
+        content: blocksToText(message.content) || '(no output)',
+        ...(message.isError === true ? { is_error: true } : {}),
+      }])
+      continue
+    }
+    const parts = []
+    for (const block of message.content ?? []) {
+      if (!block || typeof block !== 'object') continue
+      if (message.role === 'user') {
+        if (block.type === 'text' && block.text) parts.push({ type: 'text', text: block.text })
+        else if (block.type === 'image') parts.push({ type: 'text', text: '[image omitted: text-only model]' })
+        else if (block.type === 'file') parts.push({ type: 'text', text: '[file omitted: text-only model]' })
+      } else if (message.role === 'assistant') {
+        if (block.type === 'reasoning' && block.text) parts.push({ type: 'thinking', thinking: block.text })
+        if (block.type === 'text' && block.text) parts.push({ type: 'text', text: block.text })
+        else if (block.type === 'tool-call') {
+          parts.push({ type: 'tool_use', id: String(block.id ?? ''), name: block.name ?? '', input: safeJson(block.arguments, {}) })
+        }
+      }
+    }
+    pushMessage(messages, message.role === 'assistant' ? 'assistant' : 'user', parts)
+  }
+  return messages
+}
+
+function buildSystem(server, options) {
+  const parts = []
+  if (typeof options.system === 'string' && options.system.trim() !== '') parts.push(options.system)
+  for (const message of options.messages ?? []) {
+    if (message && message.role === 'system') {
+      const text = blocksToText(message.content)
+      if (text !== '') parts.push(text)
+    }
+  }
+  const suffix = typeof server.systemSuffix === 'string' ? server.systemSuffix : ''
+  if (suffix.trim() !== '') parts.push(suffix)
+  return parts.join('\n\n')
+}
+
+function buildBody(server, options) {
+  const models = server.models
+  const fallback = models[0]
+  const body = {
+    model: requestModel(server, options),
+    max_tokens: options.maxTokens ?? server.maxTokens ?? fallback.maxTokens,
+    stream: true,
+    messages: buildMessages(options),
+  }
+  const system = buildSystem(server, options)
+  if (system !== '') body.system = system
+  if (typeof server.temperature === 'number') body.temperature = options.temperature ?? server.temperature
+  if (server.thinkingMode === 'enabled') {
+    body.thinking = { type: 'enabled' }
+    if (server.thinkingBudget > 0) body.thinking.budget_tokens = server.thinkingBudget
+  } else if (server.thinkingMode === 'disabled') {
+    body.thinking = { type: 'disabled' }
+  }
+  if (Array.isArray(options.stop) && options.stop.length > 0) body.stop_sequences = options.stop
+  if (Array.isArray(options.tools) && options.tools.length > 0) {
+    body.tools = options.tools.map(tool => ({
+      name: tool.name,
+      description: tool.description ?? '',
+      input_schema: tool.parameters ?? { type: 'object', properties: {} },
+    }))
+  }
+  return body
+}
+
+/**
+ * The id to put on the wire. A session remembers (provider, model) forever, so
+ * after a rename it can keep sending the old id; on a server with exactly one
+ * configured model there is no ambiguity, and its only model answers instead of
+ * the endpoint rejecting the stale name. Logged once per call, cheap.
+ */
+function requestModel(server, options) {
+  const models = server.models
+  const wanted = typeof options.model === 'string' ? options.model : ''
+  if (wanted !== '' && models.some(model => model.id === wanted)) return wanted
+  const only = models.length === 1 ? models[0].id : ''
+  if (only !== '' && wanted !== '' && wanted !== only) {
+    logEvent('model alias on ' + server.id + ': ' + wanted + ' -> ' + only)
+    return only
+  }
+  return wanted !== '' ? wanted : (models[0]?.id ?? '')
+}
+
+function finishReason(stopReason) {
+  switch (stopReason) {
+    case 'max_tokens': return { kind: 'max-tokens' }
+    case 'tool_use': return { kind: 'tool-calls' }
+    default: return { kind: 'stop' }
+  }
+}
+
+function endpointOf(server, baseURL) {
+  const host = server.connection === 'ssh' ? '127.0.0.1 (SSH 隧道)' : server.remoteBaseURL
+  return host + ' · ' + baseURL
+}
+
+/**
+ * Turn a transport-level failure into something true about its cause. A 404
+ * from the endpoint means "this model name does not exist here", which is a
+ * configuration mismatch, not a dead SSH tunnel — the old blanket wording sent
+ * people to check ports and passwords for a problem one field always fixes.
+ */
+function describeCallError(server, options, error, baseURL) {
+  const status = typeof error?.status === 'number' ? error.status : null
+  const detail = String(error?.message ?? error)
+  const notFound = status === 404 || /does not exist|model_not_found|unknown model|no such model/i.test(detail)
+  if (notFound) {
+    const wanted = typeof options.model === 'string' && options.model !== ''
+      ? options.model
+      : (server.models[0]?.id ?? '')
+    const served = healthView(server.id).models
+    return new Error('模型名不匹配：请求的「' + wanted + '」在「' + server.label + '」端点不存在'
+      + (served.length > 0 ? '，远端实际提供：' + served.join(', ') : '')
+      + '（' + baseURL + '）。请把该服务器的模型 ID 改成远端 /v1/models 里的名字，状态页有「同步模型名」。')
+  }
+  const hint = server.connection === 'ssh'
+    ? '。请检查服务器上模型服务是否在跑、端口是否正确、SSH 密码是否有效。'
+    : '。请检查 Base URL 与 API Key。'
+  return new Error('连不上「' + server.label + '」的模型端点 ' + endpointOf(server, baseURL) + '：' + detail + hint)
+}
+
+async function openStream(server, baseURL, options) {
+  const response = await fetch(baseURL + '/messages', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-api-key': server.apiKey || 'local',
+      'anthropic-version': '2023-06-01',
+      'user-agent': USER_AGENT,
+    },
+    body: JSON.stringify(buildBody(server, options)),
+    signal: options.signal,
+  })
+  if (!response.ok || response.body === null) {
+    const detail = await response.text().catch(() => '')
+    const error = new Error('远程模型 HTTP ' + response.status + ' ' + detail.slice(0, 800))
+    error.status = response.status
+    throw error
+  }
+  return response
+}
+
+async function* streamServer(server, options) {
+  let baseURL = await baseURLOf(server)
+  let response = null
+  for (let attempt = 1; attempt <= 2 && response === null; attempt += 1) {
+    try {
+      response = await openStream(server, baseURL, options)
+    } catch (error) {
+      if (error && error.name === 'AbortError') throw error
+      const retryable = typeof error?.status !== 'number' || error.status === 502 || error.status === 503 || error.status === 504
+      if (attempt === 2 || server.connection !== 'ssh' || !retryable) {
+        throw describeCallError(server, options, error, baseURL)
+      }
+      logBoth('request to ' + server.id + ' failed (' + (error?.message ?? error) + '); rebuilding tunnel')
+      closeTunnel(server.id)
+      baseURL = await baseURLOf(server)
+    }
+  }
+
+  const decoder = new TextDecoder()
+  let buffer = ''
+  const blocks = new Map()
+  let usage = null
+  let stopReason = null
+
+  const handle = (event) => {
+    const out = []
+    switch (event.type) {
+      case 'message_start': {
+        const u = event.message?.usage
+        if (u) usage = { inputTokens: Number(u.input_tokens) || 0, outputTokens: Number(u.output_tokens) || 0 }
+        break
+      }
+      case 'content_block_start': {
+        const index = event.index
+        const block = event.content_block ?? {}
+        if (block.type === 'text') {
+          blocks.set(index, { kind: 'text', text: '' })
+          out.push({ type: 'block-start', index, blockType: 'text' })
+        } else if (block.type === 'thinking') {
+          blocks.set(index, { kind: 'reasoning', text: '' })
+          out.push({ type: 'block-start', index, blockType: 'reasoning' })
+        } else if (block.type === 'tool_use') {
+          blocks.set(index, { kind: 'tool-call', id: String(block.id ?? ''), name: block.name ?? '', json: '' })
+          out.push({ type: 'block-start', index, blockType: 'tool-call' })
+        }
+        break
+      }
+      case 'content_block_delta': {
+        const index = event.index
+        const state = blocks.get(index)
+        const delta = event.delta ?? {}
+        if (!state) break
+        if (delta.type === 'text_delta' && state.kind === 'text') {
+          state.text += delta.text ?? ''
+          out.push({ type: 'text-delta', index, text: delta.text ?? '' })
+        } else if (delta.type === 'thinking_delta' && state.kind === 'reasoning') {
+          state.text += delta.thinking ?? ''
+          out.push({ type: 'reasoning-delta', index, text: delta.thinking ?? '' })
+        } else if (delta.type === 'input_json_delta' && state.kind === 'tool-call') {
+          state.json += delta.partial_json ?? ''
+          out.push({
+            type: 'tool-call-delta',
+            index,
+            id: state.id,
+            name: state.name,
+            argumentsDelta: delta.partial_json ?? '',
+          })
+        }
+        break
+      }
+      case 'content_block_stop': {
+        const index = event.index
+        const state = blocks.get(index)
+        if (!state) break
+        blocks.delete(index)
+        if (state.kind === 'text') out.push({ type: 'block-end', index, block: { type: 'text', text: state.text } })
+        else if (state.kind === 'reasoning') out.push({ type: 'block-end', index, block: { type: 'reasoning', text: state.text } })
+        else out.push({
+          type: 'block-end',
+          index,
+          block: { type: 'tool-call', id: state.id, name: state.name, arguments: state.json === '' ? '{}' : state.json },
+        })
+        break
+      }
+      case 'message_delta': {
+        const u = event.usage
+        if (u) {
+          usage = usage ?? { inputTokens: 0, outputTokens: 0 }
+          if (Number.isFinite(u.output_tokens)) usage.outputTokens = Number(u.output_tokens)
+          if (Number.isFinite(u.input_tokens) && u.input_tokens > 0) usage.inputTokens = Number(u.input_tokens)
+        }
+        if (typeof event.delta?.stop_reason === 'string') stopReason = event.delta.stop_reason
+        break
+      }
+      case 'error': {
+        throw new Error('远程模型返回错误：' + (event.error?.message ?? 'provider error'))
+      }
+      default:
+        break
+    }
+    return out
+  }
+
+  let finished = false
+  for await (const chunk of response.body) {
+    buffer += decoder.decode(chunk, { stream: true })
+    let split
+    while ((split = buffer.indexOf('\n\n')) >= 0) {
+      const frame = buffer.slice(0, split)
+      buffer = buffer.slice(split + 2)
+      for (const line of frame.split('\n')) {
+        if (!line.startsWith('data:')) continue
+        const payload = line.slice(5).trim()
+        if (payload === '' || payload === '[DONE]') continue
+        let event
+        try { event = JSON.parse(payload) } catch { continue }
+        for (const out of handle(event)) yield out
+        if (event.type === 'message_stop' && !finished) {
+          finished = true
+          if (usage) {
+            yield {
+              type: 'usage',
+              usage: {
+                inputTokens: usage.inputTokens,
+                outputTokens: usage.outputTokens,
+                totalTokens: usage.inputTokens + usage.outputTokens,
+              },
+            }
+          }
+          yield { type: 'finish', reason: finishReason(stopReason) }
+        }
+      }
+    }
+  }
+  if (!finished) {
+    if (usage) {
+      yield {
+        type: 'usage',
+        usage: {
+          inputTokens: usage.inputTokens,
+          outputTokens: usage.outputTokens,
+          totalTokens: usage.inputTokens + usage.outputTokens,
+        },
+      }
+    }
+    yield { type: 'finish', reason: finishReason(stopReason) }
+  }
+}
+
+/* --------------------------------------------------------------- adapters */
+
+const registered = new Set()
+/** server id -> the `registerAdapter()` handle, kept so a rename can refresh
+ *  the provider metadata (the LLM registry snapshots `providerInfo()` once). */
+const registrationHandles = new Map()
+
+function createAdapter(serverId) {
+  const current = () => findServer(serverId)
+
+  const resolveModel = async (provider, model) => {
+    const server = current()
+    if (server === undefined) throw new Error('远程模型服务器已被删除：' + serverId)
+    const entry = server.models.find(item => item.id === model) ?? server.models[0]
+    return {
+      provider,
+      id: model,
+      name: entry.name ?? model,
+      context: { contextWindow: entry.contextWindow },
+      defaultMaxTokens: entry.maxTokens,
+    }
+  }
+
+  return {
+    providerInfo(provider) {
+      const server = current()
+      return { id: provider, name: server?.label ?? provider }
+    },
+    providerRetryPolicy() { return undefined },
+    imageRequestPricing() { return undefined },
+    imageRequestTarget(_provider, _model, image) {
+      return { width: image.width, height: image.height, maxBytes: image.bytes }
+    },
+    async listModels(provider) {
+      const server = current()
+      if (server === undefined) return []
+      return server.models.map(entry => ({ provider, id: entry.id, name: entry.name }))
+    },
+    resolveModel(provider, model) { return resolveModel(provider, model) },
+    async prepareCall(provider, model, signal) {
+      if (signal?.aborted === true) throw new Error('aborted')
+      return { model: await resolveModel(provider, model), stream: options => streamServer(current(), options) }
+    },
+    stream(options) {
+      const server = current()
+      if (server === undefined) throw new Error('远程模型服务器已被删除：' + serverId)
+      return streamServer(server, options)
+    },
+  }
+}
+
+function registerServer(server) {
+  if (registered.has(server.id)) return
+  try {
+    const handle = llmService?.registerAdapter([PROVIDER_PREFIX + server.id], createAdapter(server.id))
+    if (handle !== undefined && handle !== null) registrationHandles.set(server.id, handle)
+  } catch (error) {
+    logBoth('register provider ' + PROVIDER_PREFIX + server.id + ' failed: ' + (error?.message ?? error))
+    return
+  }
+  registered.add(server.id)
+  logBoth('registered provider ' + PROVIDER_PREFIX + server.id)
+}
+
+/**
+ * Withdraw one provider from the LLM registry. The registration handle returned by
+ * `registerAdapter()` *is* its disposer, and disposing removes the routes and emits
+ * `llm/adapters-updated`, so a deleted (or disabled) server disappears from the
+ * model selector instead of lingering there as a dead entry that fails on call.
+ */
+function releaseServer(serverId) {
+  const handle = registrationHandles.get(serverId)
+  registrationHandles.delete(serverId)
+  registered.delete(serverId)
+  if (typeof handle !== 'function') return
+  try {
+    handle()
+    logBoth('released provider ' + PROVIDER_PREFIX + serverId)
+  } catch (error) {
+    logBoth('release provider ' + PROVIDER_PREFIX + serverId + ' failed: ' + (error?.message ?? error))
+  }
+}
+
+/**
+ * Announce display-name changes for one provider. The LLM registry snapshots
+ * `providerInfo()` at registration time, so the model selector would keep the
+ * old provider group name; `handle.replace()` re-reads that metadata (and
+ * republishes `llm/adapters-updated`), while `llm/models-updated` tells every
+ * resident catalog to refetch model names immediately.
+ */
+function refreshProviderDisplay(serverId) {
+  const provider = PROVIDER_PREFIX + serverId
+  const handle = registrationHandles.get(serverId)
+  if (handle !== undefined && handle !== null && typeof handle.replace === 'function') {
+    try {
+      handle.replace([provider])
+    } catch (error) {
+      logBoth('refresh provider ' + provider + ' failed: ' + (error?.message ?? error))
+    }
+  }
+  try {
+    eventCtx?.emit?.('llm/models-updated', provider)
+  } catch (error) {
+    logBoth('announce models-updated for ' + provider + ' failed: ' + (error?.message ?? error))
+  }
+}
+
+let ctxRef = null
+/** Root context for publishing display-change events (see refreshProviderDisplay). */
+let eventCtx = null
+
+// Resolved once per apply: a Cordis context proxy throws "inactive context"
+// after its fiber is disposed, while the underlying service object stays
+// usable for the lifetime of the app (the HTTP route outlives the fiber that
+// registered it if a reload happens).
+function serviceOf(ctx, name) {
+  try {
+    const root = ctx && typeof ctx === 'object' ? (ctx.root ?? ctx) : null
+    if (root === null || root === undefined) return null
+    const value = root[name]
+    return value ?? null
+  } catch {
+    return null
+  }
+}
+
+let llmService = null
+let connectionService = null
+
+/* ---------------------------------------- dsh-context measured model speeds */
+// The dsh-context plugin ("Context Insights") keeps a per-session overview
+// cache under ~/.dsh/storages/dsh-context/overview-cache.v3/ (shard-*.json).
+// Each session entry records the model id DSH sent in its requests plus the
+// aggregated decode timing (contextTimeline.timing.speedMs / .speedTokens).
+// Summing those per model id yields the real measured tokens/sec for every
+// model that has ever run in this installation — including the remote models
+// this plugin registers — so the sidebar can show measured speed without a
+// manual value.
+const SPEED_TTL_MS = 60 * 1000
+let speedCache = { at: 0, data: {} }
+let speedRefreshing = false
+
+function contextStorageRoot() {
+  const override = process.env.DSH_REMOTE_MODEL_CONTEXT_STORAGE
+  if (typeof override === 'string' && override.trim() !== '') return override.trim()
+  return path.join(os.homedir(), '.dsh', 'storages', 'dsh-context', 'overview-cache.v3')
+}
+
+/** Aggregate dsh-context per-session decode timing into measured tokens/sec
+ *  per model id. Returns { [lowerModelId]: { tps, sessions } }. Synchronous;
+ *  callers cache the result (see refreshSpeeds). */
+export function readModelSpeeds(root) {
+  const dir = typeof root === 'string' && root !== '' ? root : contextStorageRoot()
+  let files
+  try { files = readdirSync(dir) } catch { return {} }
+  const buckets = {}
+  for (const file of files) {
+    if (!file.startsWith('shard-') || !file.endsWith('.json')) continue
+    let shard
+    try { shard = JSON.parse(readFileSync(path.join(dir, file), 'utf8')) } catch { continue }
+    const sessions = shard?.sessions
+    if (sessions === null || typeof sessions !== 'object') continue
+    for (const entry of Object.values(sessions)) {
+      const timeline = entry?.materialization?.values?.contextTimeline
+      const model = typeof timeline?.model === 'string' ? timeline.model.trim() : ''
+      const ms = Number(timeline?.timing?.speedMs)
+      const tokens = Number(timeline?.timing?.speedTokens)
+      if (model === '' || !Number.isFinite(ms) || ms <= 0
+        || !Number.isFinite(tokens) || tokens <= 0) continue
+      const bucket = buckets[model.toLowerCase()] ??= { ms: 0, tokens: 0, sessions: 0 }
+      bucket.ms += ms
+      bucket.tokens += tokens
+      bucket.sessions += 1
+    }
+  }
+  const out = {}
+  for (const [model, bucket] of Object.entries(buckets)) {
+    out[model] = {
+      tps: Math.round((bucket.tokens / (bucket.ms / 1000)) * 10) / 10,
+      sessions: bucket.sessions,
+    }
+  }
+  return out
+}
+
+function refreshSpeeds() {
+  if (speedRefreshing) return
+  speedRefreshing = true
+  setImmediate(() => {
+    try {
+      speedCache = { at: Date.now(), data: readModelSpeeds() }
+    } catch {
+      speedCache = { at: Date.now(), data: speedCache.data }
+    } finally {
+      speedRefreshing = false
+    }
+  })
+}
+
+/** Cached view for /state; kicks off a background refresh when stale. */
+function speedView() {
+  if (Date.now() - speedCache.at >= SPEED_TTL_MS) refreshSpeeds()
+  return speedCache.data
+}
+
+/* ------------------------------------------------------------------- HTTP */
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload)
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  })
+  res.end(body)
+}
+
+async function readJson(req) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of req) {
+    size += chunk.length
+    if (size > MAX_BODY_BYTES) throw new Error('请求体过大')
+    chunks.push(chunk)
+  }
+  if (size === 0) return {}
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+}
+
+async function testConnection(server, passwordOverride) {
+  const started = Date.now()
+  let password = passwordOverride
+  if (typeof password !== 'string' || password === '') password = await getPassword(server.id)
+  let baseURL
+  let probe = null
+  if (server.connection === 'ssh') {
+    if (password === '') return { ok: false, error: '还没有保存 SSH 密码' }
+    const original = password
+    await setPassword(server.id, original)
+    try {
+      closeTunnel(server.id)
+      baseURL = await ensureTunnel(server)
+    } catch (error) {
+      return { ok: false, error: error.message ?? String(error) }
+    }
+  } else {
+    if (!/^https?:\/\//i.test(server.remoteBaseURL)) return { ok: false, error: 'Base URL 无效' }
+    baseURL = server.remoteBaseURL.replace(/\/+$/, '')
+  }
+  try {
+    const response = await fetch(baseURL + '/models', {
+      headers: { 'x-api-key': server.apiKey || 'local', 'anthropic-version': '2023-06-01' },
+      signal: AbortSignal.timeout(15000),
+    })
+    if (!response.ok) {
+      return { ok: false, error: '模型端点返回 HTTP ' + response.status, latencyMs: Date.now() - started }
+    }
+    const payload = await response.json().catch(() => null)
+    const models = Array.isArray(payload?.data) ? payload.data.map(item => String(item?.id ?? '')).filter(Boolean) : []
+    probe = models
+    recordHistory(server, models)
+    return { ok: true, models, baseURL, latencyMs: Date.now() - started }
+  } catch (error) {
+    return { ok: false, error: '读取 ' + baseURL + '/models 失败：' + (error?.message ?? error), latencyMs: Date.now() - started }
+  }
+}
+
+/**
+ * Same-origin fence for the plugin's own HTTP surface. DSH plugin routes are
+ * registered outside the web app's login middleware, and this one can edit
+ * credentials, so it must reuse the host's admission check. Deployments that
+ * expose neither `requestRejection` nor `admit` (older builds) fall back to
+ * allowing the request, matching the plugins that predate the fence API.
+ */
+function fenced(req) {
+  const connection = connectionService
+  if (connection === undefined || connection === null) return true
+  try {
+    if (typeof connection.requestRejection === 'function') {
+      return connection.requestRejection(req) === undefined
+    }
+    if (typeof connection.admit === 'function') {
+      const verdict = connection.admit(req)
+      return !(verdict !== null && typeof verdict === 'object' && 'rejection' in verdict)
+    }
+  } catch (error) {
+    logBoth('fence check failed: ' + (error?.message ?? error))
+  }
+  return true
+}
+
+/**
+ * Host-side view of client bundle composition. This is the only way to see
+ * whether the plugin's client half reached the boot graph at all: the desktop
+ * shell loads bundles through its own carrier and reports failures only to the
+ * renderer console.
+ */
+function clientDiagnostics() {
+  const out = { hasClientModules: false, graphError: null, loaderError: null, entries: [], graphEntries: [], batches: [], ours: null }
+  try {
+    const clientModules = serviceOf(ctxRef, 'clientModules')
+    out.hasClientModules = clientModules !== undefined && clientModules !== null
+    if (out.hasClientModules && typeof clientModules.graph === 'function') {
+      const graph = clientModules.graph()
+      out.rev = graph?.rev ?? null
+      out.graphEntries = (graph?.entries ?? []).map(entry => ({
+        id: entry.id,
+        rev: entry.rev ?? null,
+        url: entry.url ?? null,
+        inject: entry.inject ?? null,
+        external: entry.external ?? null,
+      }))
+      out.batches = (graph?.batches ?? []).map(batch => ({ phase: batch.phase, url: batch.url, entries: batch.entries }))
+      out.ours = typeof clientModules.clientPath === 'function'
+        ? (clientModules.clientPath('dsh-remote-model') ?? null)
+        : null
+    }
+  } catch (error) {
+    out.graphError = error?.stack ?? String(error)
+  }
+  try {
+    const loader = serviceOf(ctxRef, 'loader')
+    out.loaderEntries = [...(loader?.entries?.() ?? [])].map(entry => {
+      let baseUrl = null
+      try { baseUrl = entry.parent?.tree?.ctx?.baseUrl ?? null } catch { baseUrl = null }
+      return {
+        name: entry.options?.name ?? null,
+        id: entry.options?.id ?? null,
+        disabled: entry.disabled === true,
+        hasFiber: entry.fiber !== undefined,
+        baseUrl,
+      }
+    })
+    out.oursLoaderEntries = out.loaderEntries.filter(entry => String(entry.name).includes('remote'))
+  } catch (error) {
+    out.loaderError = error?.stack ?? String(error)
+  }
+  return out
+}
+
+async function handle(req, res) {
+  if (!fenced(req)) return sendJson(res, 401, { ok: false, error: 'unauthorized' })
+  const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+  const route = url.pathname.slice(ROUTE_PREFIX.length) || '/'
+  try {
+    if (req.method === 'GET' && route === '/diag') {
+      const connection = connectionService
+      return sendJson(res, 200, {
+        ok: true,
+        build: BUILD,
+        hasConnection: connection !== undefined && connection !== null,
+        hasRequestRejection: typeof connection?.requestRejection === 'function',
+        hasAdmit: typeof connection?.admit === 'function',
+        client: clientDiagnostics(),
+        clientLog: clientLog.slice(-40),
+      })
+    }
+    if (req.method === 'POST' && route === '/client-log') {
+      const body = await readJson(req)
+      recordClientStage({
+        stage: typeof body?.stage === 'string' ? body.stage.slice(0, 200) : 'unknown',
+        detail: body?.detail ?? null,
+      })
+      return sendJson(res, 200, { ok: true })
+    }
+    if (req.method === 'GET' && (route === '/state' || route === '/')) {
+      const servers = []
+      for (const server of store.servers) {
+        const entry = healthView(server.id)
+        servers.push({
+          ...server,
+          hasPassword: await hasPassword(server.id),
+          provider: PROVIDER_PREFIX + server.id,
+          mismatch: mismatchOf(server, entry.models),
+        })
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        dataDir,
+        servers,
+        tunnels: Object.fromEntries(store.servers.map(server => [server.id, tunnelView(server.id)])),
+        health: Object.fromEntries(store.servers.map(server => [server.id, healthView(server.id)])),
+        history: historyView(),
+        modelSpeeds: speedView(),
+        providers: store.servers.filter(server => server.enabled && registered.has(server.id)).map(server => PROVIDER_PREFIX + server.id),
+        log: logRing.slice(-40),
+      })
+    }
+
+    if (req.method === 'GET' && route === '/history') {
+      return sendJson(res, 200, { ok: true, history: historyView() })
+    }
+
+    if (req.method === 'POST' && route === '/history/connect') {
+      const body = await readJson(req)
+      const wanted = typeof body?.id === 'string' && body.id !== '' ? body.id : null
+      const targets = wanted === null ? history.slice() : history.filter(entry => entry.key === wanted)
+      if (wanted !== null && targets.length === 0) {
+        return sendJson(res, 404, { ok: false, error: '历史连接不存在' })
+      }
+      const results = []
+      for (const entry of targets) {
+        const server = findServer(entry.serverId)
+          ?? store.servers.find(candidate => historyKey(candidate) === entry.key)
+        if (server === undefined) {
+          results.push({ key: entry.key, ok: false, error: '服务器已从设置中删除，需要重新添加并填写密码' })
+          continue
+        }
+        const outcome = await probeServer(server, true)
+        results.push({
+          key: entry.key,
+          id: server.id,
+          ok: outcome.state === 'online',
+          error: outcome.error ?? null,
+          tunnel: tunnelView(server.id),
+          health: outcome,
+        })
+      }
+      return sendJson(res, 200, { ok: true, results })
+    }
+
+    if (req.method === 'POST' && route === '/servers') {
+      const body = await readJson(req)
+      const raw = Array.isArray(body?.servers) ? body.servers : []
+      const blank = blankModelIds(raw)
+      if (blank.length > 0) return sendJson(res, 400, { ok: false, errors: blank })
+      const incoming = raw.map(normalizeServer)
+      const errors = validateServers(incoming)
+      if (errors.length > 0) return sendJson(res, 400, { ok: false, errors })
+      const before = new Map(store.servers.map(server => [server.id, server]))
+      for (const server of incoming) {
+        const previous = before.get(server.id)
+        if (previous && JSON.stringify(previous) !== JSON.stringify(server)) closeTunnel(server.id)
+      }
+      for (const id of before.keys()) {
+        if (incoming.some(server => server.id === id)) continue
+        closeTunnel(id)
+        releaseServer(id)
+        await setPassword(id, '')
+      }
+      store.servers = incoming
+      await persistStore(incoming)
+      for (const server of incoming) {
+        if (server.enabled) registerServer(server)
+        else releaseServer(server.id)
+      }
+      // A full save may also carry display-name edits: refresh the registry
+      // snapshot for providers whose label or model names changed.
+      for (const server of incoming) {
+        const previous = before.get(server.id)
+        if (previous === undefined || !server.enabled) continue
+        if (previous.label !== server.label
+          || JSON.stringify(previous.models) !== JSON.stringify(server.models)) {
+          refreshProviderDisplay(server.id)
+        }
+      }
+      for (const server of incoming) {
+        if (server.enabled && server.connection === 'ssh' && await hasPassword(server.id)) {
+          ensureTunnel(server).catch(() => { /* status is reported by /state */ })
+        }
+      }
+      for (const server of incoming) probeServer(server).catch(() => { /* surfaced by the next /state */ })
+      logBoth('saved ' + incoming.length + ' server(s)')
+      return sendJson(res, 200, { ok: true, warnings: saveWarnings(incoming) })
+    }
+
+    if (req.method === 'POST' && route === '/models/sync') {
+      const body = await readJson(req)
+      const id = String(body?.id ?? '')
+      const server = findServer(id)
+      if (server === undefined) return sendJson(res, 404, { ok: false, error: '服务器不存在：' + id })
+      const entry = healthView(server.id)
+      if (entry.state !== 'online' || entry.models.length === 0) {
+        return sendJson(res, 409, {
+          ok: false,
+          error: '「' + (server.label || server.id) + '」还没探测成功，无法知道远端真实的模型名。先点「测试连接/重连」。',
+        })
+      }
+      const plan = planModelSync(server, entry.models, entry.meta)
+      if (plan.changes.length === 0) {
+        return sendJson(res, 200, { ok: true, changes: [], models: server.models })
+      }
+      if (body?.apply === false) {
+        return sendJson(res, 200, { ok: true, changes: plan.changes, models: plan.models })
+      }
+      const next = { ...server, models: plan.models }
+      store.servers = store.servers.map(candidate => (candidate.id === server.id ? next : candidate))
+      await persistStore(store.servers)
+      refreshProviderDisplay(server.id)
+      logBoth('synced model ids on ' + server.id + ': ' + plan.changes.join('; '))
+      probeServer(next, true).catch(() => { /* the next /state reports it */ })
+      return sendJson(res, 200, { ok: true, changes: plan.changes, models: plan.models })
+    }
+
+    if (req.method === 'POST' && route === '/rename') {
+      const body = await readJson(req)
+      const id = String(body?.id ?? '')
+      const server = findServer(id)
+      if (server === undefined) return sendJson(res, 404, { ok: false, error: '服务器不存在：' + id })
+      const next = { ...server, models: server.models.map(model => ({ ...model })) }
+      if (typeof body?.label === 'string') {
+        const label = body.label.trim()
+        if (label === '') return sendJson(res, 400, { ok: false, error: '服务器显示名称不能为空' })
+        if (label.length > 80) return sendJson(res, 400, { ok: false, error: '服务器显示名称不能超过 80 个字符' })
+        next.label = label
+      }
+      if (Array.isArray(body?.models)) {
+        const names = new Map()
+        for (const item of body.models) {
+          if (item === null || typeof item !== 'object') continue
+          const modelId = String(item.id ?? '')
+          if (modelId === '') continue
+          const name = typeof item.name === 'string' ? item.name.trim() : ''
+          if (name === '') return sendJson(res, 400, { ok: false, error: '模型「' + modelId + '」的显示名称不能为空' })
+          if (name.length > 80) return sendJson(res, 400, { ok: false, error: '模型「' + modelId + '」的显示名称不能超过 80 个字符' })
+          names.set(modelId, name)
+        }
+        next.models = next.models.map(model => (names.has(model.id) ? { ...model, name: names.get(model.id) } : model))
+      }
+      if (JSON.stringify(next) === JSON.stringify(server)) return sendJson(res, 200, { ok: true, server })
+      store.servers = store.servers.map(candidate => (candidate.id === id ? next : candidate))
+      await persistStore(store.servers)
+      logBoth('renamed provider ' + PROVIDER_PREFIX + id + ' → ' + next.label)
+      refreshProviderDisplay(id)
+      return sendJson(res, 200, { ok: true, server: next })
+    }
+
+    if (req.method === 'POST' && route === '/password') {
+      const body = await readJson(req)
+      const id = String(body?.id ?? '')
+      if (findServer(id) === undefined) return sendJson(res, 404, { ok: false, error: '服务器不存在' })
+      const saved = await setPassword(id, typeof body?.password === 'string' ? body.password : '')
+      closeTunnel(id)
+      const server = findServer(id)
+      if (server?.enabled && server.connection === 'ssh' && saved) {
+        ensureTunnel(server).catch(() => { /* reported by /state */ })
+      }
+      if (server) probeServer(server).catch(() => { /* reported by /state */ })
+      return sendJson(res, 200, { ok: true, hasPassword: saved })
+    }
+
+    if (req.method === 'POST' && route === '/test') {
+      const body = await readJson(req)
+      if (body?.server === undefined) return sendJson(res, 400, { ok: false, error: '缺少 server' })
+      const server = normalizeServer(body.server)
+      const result = await testConnection(server, typeof body.password === 'string' ? body.password : undefined)
+      return sendJson(res, 200, result)
+    }
+
+    if (req.method === 'POST' && route === '/tunnel') {
+      const body = await readJson(req)
+      const id = String(body?.id ?? '')
+      const server = findServer(id)
+      if (server === undefined) return sendJson(res, 404, { ok: false, error: '服务器不存在' })
+      if (body?.action === 'close') {
+        closeTunnel(id)
+        return sendJson(res, 200, { ok: true, tunnel: tunnelView(id) })
+      }
+      if (server.connection !== 'ssh') return sendJson(res, 400, { ok: false, error: '直连模式不需要隧道' })
+      try {
+        await ensureTunnel(server)
+        return sendJson(res, 200, { ok: true, tunnel: tunnelView(id) })
+      } catch (error) {
+        return sendJson(res, 200, { ok: false, error: error.message ?? String(error), tunnel: tunnelView(id) })
+      }
+    }
+
+    if (req.method === 'POST' && route === '/probe') {
+      const body = await readJson(req)
+      const id = typeof body?.id === 'string' ? body.id : ''
+      if (id !== '') {
+        const server = findServer(id)
+        if (server === undefined) return sendJson(res, 404, { ok: false, error: '服务器不存在' })
+        await probeServer(server, true)
+      } else {
+        await probeAll(true)
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        health: Object.fromEntries(store.servers.map(server => [server.id, healthView(server.id)])),
+      })
+    }
+
+    return sendJson(res, 404, { ok: false, error: 'not found' })
+  } catch (error) {
+    logBoth('api ' + route + ' failed: ' + (error?.message ?? error))
+    return sendJson(res, 500, { ok: false, error: error?.message ?? String(error) })
+  }
+}
+
+/* ------------------------------------------------------------------ apply */
+
+export function apply(ctx, config) {
+  ctxRef = ctx
+  eventCtx = ctx?.root ?? ctx
+  // Resolve through the ROOT context: DSH's loader may run `apply` inside a
+  // short-lived context that is already inactive by the time a request lands
+  // (observed live: "cannot get required service \"llm\" in inactive context"
+  // on every settings-page save). The root context never goes inactive.
+  llmService = serviceOf(ctx, 'llm')
+  connectionService = serviceOf(ctx, 'connection')
+  const overrides = config && typeof config === 'object' ? config : {}
+  if (typeof overrides.dataDir === 'string' && overrides.dataDir.trim() !== '') {
+    // Optional escape hatch for unusual home layouts and tests.
+    dataDir = overrides.dataDir.trim()
+  }
+  if (Number.isFinite(overrides.historyPersistMs) && overrides.historyPersistMs >= 0) {
+    historyPersistDelayMs = Number(overrides.historyPersistMs)
+  }
+
+  const ready = loadStore()
+    .then(async () => {
+      await loadHistory()
+      refreshSpeeds()
+      for (const server of store.servers) if (server.enabled) registerServer(server)
+      for (const server of store.servers) {
+        if (server.enabled && server.connection === 'ssh' && await hasPassword(server.id)) {
+          ensureTunnel(server).catch(error => logBoth('prewarm ' + server.id + ' failed: ' + error.message))
+        }
+      }
+      startProber(overrides.probeIntervalMs)
+      const firstProbe = setTimeout(() => { probeAll(false).catch(() => {}) }, 3000)
+      if (typeof firstProbe.unref === 'function') firstProbe.unref()
+    })
+    .catch(error => logBoth('startup failed: ' + (error?.message ?? error)))
+
+  // Route registration itself must not wait for disk IO: the settings page
+  // should answer /state even while the store is still loading.
+  const registerRoute = () => ctx.webServer.register({ kind: 'prefix', path: ROUTE_PREFIX, handler: handle })
+  try {
+    if (typeof ctx.effect === 'function') ctx.effect(registerRoute, 'dsh-remote-model: settings api')
+    else registerRoute()
+  } catch (error) {
+    if (/duplicate/i.test(String(error?.message))) {
+      // A previous fiber of this plugin leaked the route (its disposer was
+      // never scoped). Refuse to fail activation: the old handler keeps
+      // serving until the app restarts with this build.
+      logBoth('route ' + ROUTE_PREFIX + ' already registered by a previous instance; '
+        + 'restart DSH to activate build ' + BUILD)
+    } else {
+      throw error
+    }
+  }
+
+  const dispose = () => {
+    stopProber()
+    closeAllTunnels()
+    ctxRef = null
+    eventCtx = null
+  }
+  if (typeof ctx.effect === 'function') ctx.effect(() => dispose, 'dsh-remote-model: tunnels')
+  else if (typeof ctx.on === 'function') ctx.on('dispose', dispose)
+
+  ready.then(() => {
+    ctx.logger?.info?.('[remote-model] ' + store.servers.length + ' server(s), providers: '
+      + store.servers.filter(server => server.enabled).map(server => PROVIDER_PREFIX + server.id).join(', '))
+  })
+}
