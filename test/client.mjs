@@ -598,6 +598,8 @@ await check('save-and-enable appends exactly one server', async () => {
   const added = posted.body.servers[2]
   assert(added.id !== 'demo' && added.id !== 'lab124', 'new server id is ' + added.id)
   assert(added.connection === 'ssh', 'new server connection is ' + added.connection)
+  assert(Array.isArray(added.models) && added.models.length === 1 && added.models[0].id === 'fake-model',
+    'blank model ID should resolve from /test: ' + JSON.stringify(added.models))
 })
 
 await check('apply() registers the right-sidebar tab through betterSidebar', () => {

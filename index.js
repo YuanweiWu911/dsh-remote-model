@@ -35,7 +35,7 @@ export const inject = ['llm', 'webServer']
 const ROUTE_PREFIX = '/dsh-remote-model/api'
 const PROVIDER_PREFIX = 'remote-'
 const USER_AGENT = 'dsh-remote-model/0.1.0'
-const BUILD = '0.1.0+26'
+const BUILD = '0.1.0+31'
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 
 // Thinking level picker → budget_tokens. The wire protocol (vLLM's Anthropic
@@ -286,6 +286,7 @@ function blankModelIds(rawServers) {
 }
 
 const store = { servers: [] }
+let persistQueue = Promise.resolve()
 
 async function loadStore() {
   try {
@@ -301,10 +302,27 @@ async function loadStore() {
 }
 
 async function persistStore(servers) {
+  // probe / sync / HTTP handlers can persist at the same time. Writes share one
+  // tmp file and are chained, otherwise two interleaved writeFile calls can
+  // stitch two JSON documents together and leave servers.json unparsable.
+  persistQueue = persistQueue.then(
+    () => writeStoreSnapshot(servers),
+    () => writeStoreSnapshot(servers),
+  )
+  return persistQueue
+}
+
+async function writeStoreSnapshot(servers) {
   await ensureDir()
-  const tmp = serversFile() + '.tmp'
-  await fsp.writeFile(tmp, JSON.stringify({ version: 1, servers }, null, 2), { mode: 0o600 })
-  await fsp.rename(tmp, serversFile())
+  const target = serversFile()
+  const tmp = target + '.' + process.pid + '.' + Date.now() + '.tmp'
+  try {
+    await fsp.writeFile(tmp, JSON.stringify({ version: 1, servers }, null, 2), { mode: 0o600 })
+    await fsp.rename(tmp, target)
+  } catch (error) {
+    await fsp.rm(tmp, { force: true }).catch(() => { /* best effort */ })
+    throw error
+  }
 }
 
 function findServer(id) {

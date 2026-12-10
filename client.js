@@ -79,8 +79,8 @@ window.__ModuleLoader__.load({
         apiKeyLabel: 'API Key（可选）',
         modelsLabel: '模型',
         modelId: '模型 ID',
-        modelIdHint: '必须与远端 /v1/models 返回的模型 ID 完全一致，例如 qwen38、qwen38-gguf',
-        modelsAutoHint: '只需填远端模型 ID。显示名称、上下文窗口与最大输出都由插件探测时自动读取维护；一个端点有多个模型时，保存后在状态页点「同步模型名」自动补全。',
+        modelIdHint: '可留空：保存时自动从远端 /v1/models 读取模型列表；填写则作为指定模型 ID（须与远端完全一致）',
+        modelsAutoHint: '模型 ID 可留空：保存时会自动读取端点模型列表并全部接入；填写则只接入指定模型。显示名称、上下文窗口与最大输出都由插件探测时自动维护。',
         removeServer: '删除服务器',
         removeOk: '已删除服务器「{{label}}」',
         confirmRemove: '确认删除服务器「{{label}}」？',
@@ -234,8 +234,8 @@ window.__ModuleLoader__.load({
         apiKeyLabel: 'API key (optional)',
         modelsLabel: 'Models',
         modelId: 'Model ID',
-        modelIdHint: 'Must exactly match a model ID from the endpoint\'s /v1/models, e.g. qwen38 or qwen38-gguf',
-        modelsAutoHint: 'Only the remote model ID is needed. Display name, context window and max output are read from the endpoint automatically; when one endpoint serves several models, use 同步模型名 on the status page to import the rest.',
+        modelIdHint: 'Optional: leave blank to read the model list from /v1/models on save; a value pins that exact model ID',
+        modelsAutoHint: 'The model ID is optional: on save the plugin reads the endpoint model list and imports all of it; a value imports only that model. Display name, context window and max output are maintained automatically.',
         removeServer: 'Delete server',
         removeOk: 'Removed {{label}}',
         confirmRemove: 'Delete server "{{label}}"?',
@@ -913,9 +913,24 @@ window.__ModuleLoader__.load({
         setResult(null)
         setError('')
         try {
+          let payload = toPayload(draft)
+          if (payload.models.every(model => model.id.trim() === '')) {
+            // Blank model ID: ask the endpoint for its real model list first, so
+            // the user never has to look up /v1/models by hand. A pin still wins
+            // when the field is filled in.
+            const probe = await request('/test', {
+              method: 'POST',
+              body: JSON.stringify({ server: payload, password: password === '' ? undefined : password }),
+            })
+            if (!probe?.ok || !Array.isArray(probe.models) || probe.models.length === 0) {
+              throw new Error('读取端点模型列表失败：' + (probe?.error ?? '端点没有返回任何模型')
+                + '。请先点「测试连接」确认连接信息，或手动填写模型 ID。')
+            }
+            payload = { ...payload, models: probe.models.map(id => ({ ...emptyModel(), id })) }
+          }
           const outcome = await request('/servers', {
             method: 'POST',
-            body: JSON.stringify({ servers: [...servers.map(toPayload), toPayload(draft)] }),
+            body: JSON.stringify({ servers: [...servers.map(toPayload), payload] }),
           })
           if (draft.connection === 'ssh' && password !== '') {
             await request('/password', { method: 'POST', body: JSON.stringify({ id: draft.id, password }) })
