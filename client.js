@@ -78,9 +78,6 @@ window.__ModuleLoader__.load({
         baseUrlHint: 'Anthropic 兼容端点，例如 http://10.0.0.5:8001/v1',
         apiKeyLabel: 'API Key（可选）',
         modelsLabel: '模型',
-        modelId: '模型 ID',
-        modelIdHint: '可留空：保存时自动从远端 /v1/models 读取模型列表；填写则作为指定模型 ID（须与远端完全一致）',
-        modelsAutoHint: '模型 ID 可留空：保存时会自动读取端点模型列表并全部接入；填写则只接入指定模型。显示名称、上下文窗口与最大输出都由插件探测时自动维护。',
         removeServer: '删除服务器',
         removeOk: '已删除服务器「{{label}}」',
         confirmRemove: '确认删除服务器「{{label}}」？',
@@ -232,9 +229,6 @@ window.__ModuleLoader__.load({
         baseUrlHint: 'Anthropic-compatible endpoint, e.g. http://10.0.0.5:8001/v1',
         apiKeyLabel: 'API key (optional)',
         modelsLabel: 'Models',
-        modelId: 'Model ID',
-        modelIdHint: 'Optional: leave blank to read the model list from /v1/models on save; a value pins that exact model ID',
-        modelsAutoHint: 'The model ID is optional: on save the plugin reads the endpoint model list and imports all of it; a value imports only that model. Display name, context window and max output are maintained automatically.',
         removeServer: 'Delete server',
         removeOk: 'Removed {{label}}',
         confirmRemove: 'Delete server "{{label}}"?',
@@ -788,24 +782,6 @@ window.__ModuleLoader__.load({
       return h('div', { style: { ...styles.notice, ...palette } }, children)
     }
 
-    function ModelRows(props) {
-      const { server, index, patchServer } = props
-      // 新增模型页只填一个远端模型 ID：显示名称、上下文窗口、最大输出都由
-      // 探测自动维护；一个端点多个模型时，保存后在状态页点「同步模型名」补全。
-      const model = server.models[0] ?? emptyModel()
-      const patchId = value => patchServer(index, 'models', [{ ...model, id: value }])
-
-      return h('div', null,
-        h('div', { style: styles.sectionTitle }, t('modelsLabel')),
-        h('div', { style: styles.hint }, t('modelsAutoHint')),
-        h(Field, { label: t('modelId'), hint: t('modelIdHint') },
-          h(TextInput, {
-            value: model.id,
-            placeholder: 'qwen38',
-            onChange: patchId,
-          })))
-    }
-
     /**
      * Configured model ids versus the ids the endpoint actually serves. One
      * hook, used by the status card and the saved-server row, so the verdict
@@ -901,7 +877,6 @@ window.__ModuleLoader__.load({
       const [error, setError] = React.useState('')
 
       const patch = (key, value) => setDraft(current => ({ ...current, [key]: value }))
-      const patchServer = (ignoredIndex, key, value) => patch(key, value)
 
       const test = async () => {
         setBusy('test')
@@ -927,16 +902,16 @@ window.__ModuleLoader__.load({
         try {
           let payload = toPayload(draft)
           if (payload.models.every(model => model.id.trim() === '')) {
-            // Blank model ID: ask the endpoint for its real model list first, so
-            // the user never has to look up /v1/models by hand. A pin still wins
-            // when the field is filled in.
+            // The new-server form has no model fields at all: always ask the
+            // endpoint for its real model list on save, so the user never has to
+            // look up /v1/models by hand and every served model is imported.
             const probe = await request('/test', {
               method: 'POST',
               body: JSON.stringify({ server: payload, password: password === '' ? undefined : password }),
             })
             if (!probe?.ok || !Array.isArray(probe.models) || probe.models.length === 0) {
               throw new Error('读取端点模型列表失败：' + (probe?.error ?? '端点没有返回任何模型')
-                + '。请先点「测试连接」确认连接信息，或手动填写模型 ID。')
+                + '。请先点「测试连接」确认连接信息。')
             }
             payload = { ...payload, models: probe.models.map(id => ({ ...emptyModel(), id })) }
           }
@@ -1027,7 +1002,6 @@ window.__ModuleLoader__.load({
           h(Field, { label: t('temperatureLabel') },
             h(TextInput, { value: draft.temperature, placeholder: '0.7', onChange: value => patch('temperature', value) }))),
 
-        h(ModelRows, { server: draft, index: 0, patchServer }),
 
         result !== null
           ? h('div', { style: { marginTop: 10 } },
