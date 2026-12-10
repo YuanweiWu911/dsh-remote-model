@@ -8,6 +8,7 @@
  *   - a blank model id is refused at save time (no invented `model-N`)
  *   - duplicate model ids inside one server are refused
  *   - a 1:1 drift is repaired by the probe itself and persisted to disk
+ *   - llama.cpp's meta.n_ctx (no max_model_len) also feeds the auto-sync
  *   - an ambiguous drift is reported as `mismatch` and fixed by POST /models/sync,
  *     keeping display names and taking contextWindow from max_model_len
  *   - an endpoint 404 now reads "模型名不匹配", not "check your SSH password"
@@ -50,6 +51,19 @@ const singleServer = http.createServer((req, res) => {
 })
 await new Promise(resolve => singleServer.listen(0, '127.0.0.1', resolve))
 const singlePort = singleServer.address().port
+
+/** Serves the llama.cpp shape: no max_model_len, only meta.n_ctx. */
+const ctxServer = http.createServer((req, res) => {
+  if (req.url.endsWith('/models')) {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ data: [{ id: 'qwen38-gguf', meta: { n_ctx: 262144, n_ctx_train: 262144 } }] }))
+    return
+  }
+  res.writeHead(404)
+  res.end()
+})
+await new Promise(resolve => ctxServer.listen(0, '127.0.0.1', resolve))
+const ctxServerPort = ctxServer.address().port
 
 /** Serves two models and rejects an unknown model name exactly like vLLM. */
 let lastMessageBody = null
@@ -193,6 +207,39 @@ const onDisk = JSON.parse(await fsp.readFile(path.join(tmp, 'servers.json'), 'ut
 assert.equal(onDisk.servers[0].models[0].id, 'qwen38', 'repaired id is persisted')
 assert.equal(onDisk.servers[0].models[0].maxTokens, 262144, 'auto-set max output is persisted')
 assert.equal(onDisk.servers[0].models[0].contextWindow, 262144, 'auto-set context window is persisted')
+
+/* -------- 3b. llama.cpp meta.n_ctx (no max_model_len) also auto-syncs ----- */
+
+const savedCtx = await api('/servers', {
+  method: 'POST',
+  body: JSON.stringify({
+    servers: [
+      direct('solo', '124-qwen38-8bit', singlePort, [
+        { id: 'qwen38', name: '本地显示名', contextWindow: 131072, maxTokens: 8192 },
+      ]),
+      direct('ctxonly', 'llama.cpp 风格端点', ctxServerPort, [
+        { id: 'qwen38-gguf', name: 'Qwen3.8-27B', contextWindow: 131072, maxTokens: 32768 },
+      ]),
+    ],
+  }),
+})
+assert.equal(savedCtx.status, 200, JSON.stringify(savedCtx.body))
+
+let ctxonly = null
+for (let attempt = 0; attempt < 100; attempt += 1) {
+  current = await state()
+  ctxonly = current.servers.find(server => server.id === 'ctxonly')
+  if (ctxonly !== undefined && current.health.ctxonly?.meta['qwen38-gguf']?.maxModelLen === 262144) break
+  await new Promise(resolve => setTimeout(resolve, 30))
+}
+assert.equal(ctxonly?.models[0].contextWindow, 262144, 'llama.cpp meta.n_ctx syncs the context window')
+assert.equal(ctxonly?.models[0].maxTokens, 262144, 'llama.cpp meta.n_ctx syncs the max output')
+assert.equal(current.health.ctxonly?.meta['qwen38-gguf']?.maxModelLen, 262144, JSON.stringify(current.health.ctxonly))
+
+const ctxOnDisk = JSON.parse(await fsp.readFile(path.join(tmp, 'servers.json'), 'utf8'))
+const ctxOnDiskServer = ctxOnDisk.servers.find(server => server.id === 'ctxonly')
+assert.equal(ctxOnDiskServer.models[0].contextWindow, 262144, 'meta.n_ctx sync is persisted')
+assert.equal(ctxOnDiskServer.models[0].maxTokens, 262144, 'meta.n_ctx max output is persisted')
 
 /* ------------------- 4. ambiguous drift: mismatch + /models/sync --------- */
 

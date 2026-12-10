@@ -1,5 +1,17 @@
 # Changelog — dsh-remote-model
 
+## 0.1.0+26 — 自动同步识别 llama.cpp 的 meta.n_ctx
+
+用户反馈：llama.cpp 端点（`llama-server`）的 `/v1/models` 只返回 `meta.n_ctx`、没有
+`max_model_len`，导致自动同步不触发，srv-3niq 的上下文窗口停留在旧值 131072。
+
+- 探测元数据解析增加 `meta.n_ctx` / `meta.n_ctx_train` 兜底（优先级低于 `max_model_len`、
+  `maxModelLen`、`context_length`），llama.cpp 端点现在也会自动纠正上下文窗口与最大输出并持久化。
+- `test/naming.mjs` 新增「llama.cpp 风格端点」用例：只返回 `meta.n_ctx` 的模型列表也会同步
+  并落盘。
+- README 与《dsh-remote-model插件使用说明.md》同步更新；16.12 排障条目改为「远端不提供任何
+  上下文长度字段时才保留旧值」。
+
 ## 0.1.0+25 — 新增模型页移除「上下文窗口 / 默认最大输出」两个字段
 
 用户反馈：这两个参数本来就由插件自动读取维护，表单里还让用户设置只会增加复杂度。

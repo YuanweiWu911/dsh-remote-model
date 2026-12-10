@@ -35,7 +35,7 @@ export const inject = ['llm', 'webServer']
 const ROUTE_PREFIX = '/dsh-remote-model/api'
 const PROVIDER_PREFIX = 'remote-'
 const USER_AGENT = 'dsh-remote-model/0.1.0'
-const BUILD = '0.1.0+25'
+const BUILD = '0.1.0+26'
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 
 // Thinking level picker → budget_tokens. The wire protocol (vLLM's Anthropic
@@ -537,7 +537,10 @@ async function probeServer(server, force = false) {
           const id = String(item?.id ?? '')
           if (id === '') continue
           models.push(id)
-          const limit = Number(item?.max_model_len ?? item?.maxModelLen ?? item?.context_length)
+          const limit = Number(
+            item?.max_model_len ?? item?.maxModelLen ?? item?.context_length
+              ?? item?.meta?.n_ctx ?? item?.meta?.n_ctx_train,
+          )
           meta[id] = {
             maxModelLen: Number.isFinite(limit) && limit > 0 ? Math.round(limit) : 0,
             root: typeof item?.root === 'string' ? item.root : '',
