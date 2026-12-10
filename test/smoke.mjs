@@ -176,11 +176,13 @@ const renamed = await api('/rename', {
 })
 assert.equal(renamed.status, 200, JSON.stringify(renamed.body))
 assert.equal(renamed.body.server.label, 'Fake lab (short)')
-assert.equal(renamed.body.server.models[0].name, 'Short')
+// Model display names are derived (模型ID-服务器IP-端口); the legacy `models`
+// array in the request is tolerated but ignored.
+assert.equal(renamed.body.server.models[0].name, 'Fake')
 
 state = (await api('/state')).body
 assert.equal(state.servers[0].label, 'Fake lab (short)', 'renamed label in /state')
-assert.equal(state.servers[0].models[0].name, 'Short')
+assert.equal(state.servers[0].models[0].name, 'Fake')
 // The registry snapshots providerInfo() at registration: the rename must ask
 // the LLM registry to re-read it, otherwise the chat model selector keeps the
 // old provider group name.
@@ -197,10 +199,6 @@ assert.equal(adapterReplacements.length, renameReplacementsBefore + 1, 'unchange
 // Unknown ids and blank names are rejected.
 assert.equal((await api('/rename', { method: 'POST', body: JSON.stringify({ id: 'nope' }) })).status, 404)
 assert.equal((await api('/rename', { method: 'POST', body: JSON.stringify({ id: 'fake', label: '   ' }) })).status, 400)
-assert.equal((await api('/rename', {
-  method: 'POST',
-  body: JSON.stringify({ id: 'fake', models: [{ id: 'fake-model', name: '' }] }),
-})).status, 400)
 const renamedOnDisk = JSON.parse(await fsp.readFile(path.join(tmp, 'servers.json'), 'utf8'))
 assert.equal(renamedOnDisk.servers[0].label, 'Fake lab (short)', 'rename persisted')
 
@@ -270,7 +268,7 @@ assert.equal(JSON.stringify(historyOnDisk).includes('secret-key'), false, 'histo
 
 const adapter = adapters.get('remote-fake')
 const models = await adapter.listModels('remote-fake')
-assert.deepEqual(models, [{ provider: 'remote-fake', id: 'fake-model', name: 'Fake' }])
+assert.deepEqual(models, [{ provider: 'remote-fake', id: 'fake-model', name: 'fake-model-127.0.0.1-' + modelPort }])
 const resolved = await adapter.resolveModel('remote-fake', 'fake-model')
 assert.equal(resolved.context.contextWindow, 65536)
 assert.equal(resolved.defaultMaxTokens, 4096)

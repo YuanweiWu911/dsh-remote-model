@@ -35,7 +35,7 @@ export const inject = ['llm', 'webServer']
 const ROUTE_PREFIX = '/dsh-remote-model/api'
 const PROVIDER_PREFIX = 'remote-'
 const USER_AGENT = 'dsh-remote-model/0.1.0'
-const BUILD = '0.1.0+31'
+const BUILD = '0.1.0+32'
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 
 // Thinking level picker → budget_tokens. The wire protocol (vLLM's Anthropic
@@ -328,6 +328,40 @@ async function writeStoreSnapshot(servers) {
 function findServer(id) {
   return store.servers.find(server => server.id === id)
 }
+
+/* ------------------------------------------------------- display naming */
+
+/**
+ * Host and port of the remote model endpoint. For SSH servers that is the SSH
+ * host (the machine that runs vLLM) plus the remote model port; for direct
+ * servers it is the Base URL's host/port.
+ */
+function endpointHostPort(server) {
+  if (server.connection === 'ssh') {
+    return { host: server.sshHost, port: String(server.remotePort) }
+  }
+  const base = server.remoteBaseURL
+  try {
+    const url = new URL(base)
+    return { host: url.hostname, port: url.port || (url.protocol === 'https:' ? '443' : '80') }
+  } catch (error) {
+    const rest = base.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split('/')[0]
+    return { host: rest, port: '' }
+  }
+}
+
+/**
+ * Uniform, user-independent display name: 模型ID-服务器IP-远端模型端口,
+ * e.g. `qwen38-gguf-192.168.182.125-8001`. Keeping it derived means the name
+ * always matches the endpoint (host/port changes never leave stale labels) and
+ * users can no longer diverge from it by hand.
+ */
+function modelDisplayName(server, modelId) {
+  const { host, port } = endpointHostPort(server)
+  const head = host === '' ? modelId : modelId + '-' + host
+  return port === '' ? head : head + '-' + port
+}
+
 
 /* ---------------------------------------------------------------- tunnels */
 
@@ -1181,7 +1215,7 @@ function createAdapter(serverId) {
     return {
       provider,
       id: model,
-      name: entry.name ?? model,
+      name: modelDisplayName(server, model),
       context: { contextWindow: entry.contextWindow },
       defaultMaxTokens: entry.maxTokens,
     }
@@ -1200,7 +1234,7 @@ function createAdapter(serverId) {
     async listModels(provider) {
       const server = current()
       if (server === undefined) return []
-      return server.models.map(entry => ({ provider, id: entry.id, name: entry.name }))
+      return server.models.map(entry => ({ provider, id: entry.id, name: modelDisplayName(server, entry.id) }))
     },
     resolveModel(provider, model) { return resolveModel(provider, model) },
     async prepareCall(provider, model, signal) {
@@ -1669,19 +1703,8 @@ async function handle(req, res) {
         if (label.length > 80) return sendJson(res, 400, { ok: false, error: '服务器显示名称不能超过 80 个字符' })
         next.label = label
       }
-      if (Array.isArray(body?.models)) {
-        const names = new Map()
-        for (const item of body.models) {
-          if (item === null || typeof item !== 'object') continue
-          const modelId = String(item.id ?? '')
-          if (modelId === '') continue
-          const name = typeof item.name === 'string' ? item.name.trim() : ''
-          if (name === '') return sendJson(res, 400, { ok: false, error: '模型「' + modelId + '」的显示名称不能为空' })
-          if (name.length > 80) return sendJson(res, 400, { ok: false, error: '模型「' + modelId + '」的显示名称不能超过 80 个字符' })
-          names.set(modelId, name)
-        }
-        next.models = next.models.map(model => (names.has(model.id) ? { ...model, name: names.get(model.id) } : model))
-      }
+      // Model display names are derived (模型ID-服务器IP-端口) and never taken
+      // from the request; a legacy `models` array is tolerated and ignored.
       if (JSON.stringify(next) === JSON.stringify(server)) return sendJson(res, 200, { ok: true, server })
       store.servers = store.servers.map(candidate => (candidate.id === id ? next : candidate))
       await persistStore(store.servers)

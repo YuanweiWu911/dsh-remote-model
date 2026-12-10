@@ -195,7 +195,9 @@ for (let attempt = 0; attempt < 100; attempt += 1) {
   await new Promise(resolve => setTimeout(resolve, 30))
 }
 assert.ok(soloHealth !== null, 'the probe repaired the configured id')
-assert.equal(solo.models[0].name, '本地显示名', 'display name survives the rename')
+// Display names are derived from the endpoint, never stored/edited by hand.
+const soloListed = await adapters.get('remote-solo').listModels('remote-solo')
+assert.equal(soloListed[0].name, 'qwen38-127.0.0.1-' + singlePort, JSON.stringify(soloListed))
 assert.equal(solo.mismatch, null, 'no mismatch once repaired')
 assert.equal(soloHealth.reconciled?.from, 'model-1', JSON.stringify(soloHealth))
 assert.equal(soloHealth.reconciled?.to, 'qwen38', JSON.stringify(soloHealth))
@@ -279,7 +281,11 @@ assert.ok(synced.body.changes.some(change => change.includes('second -> beta')),
 current = await state()
 const syncedPair = current.servers.find(server => server.id === 'pair')
 assert.deepEqual(syncedPair.models.map(model => model.id), ['alpha', 'beta'])
-assert.deepEqual(syncedPair.models.map(model => model.name), ['一号', '二号'], 'display names are kept')
+const pairListed = await adapters.get('remote-pair').listModels('remote-pair')
+assert.deepEqual(pairListed.map(model => model.name), [
+  'alpha-127.0.0.1-' + multiPort,
+  'beta-127.0.0.1-' + multiPort,
+], JSON.stringify(pairListed))
 assert.equal(syncedPair.models[0].contextWindow, 65536, 'context window follows max_model_len')
 assert.equal(syncedPair.models[1].contextWindow, 8192, 'context window follows max_model_len')
 assert.equal(syncedPair.models[0].maxTokens, 65536, 'max output follows max_model_len')

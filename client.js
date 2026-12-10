@@ -86,9 +86,8 @@ window.__ModuleLoader__.load({
         confirmRemove: '确认删除服务器「{{label}}」？',
         rename: '重命名',
         renameServerTitle: '重命名服务器',
-        renameHint: '只改显示名称：内部 ID 和模型 ID 不变。保存后右侧栏与对话栏的模型选择器会同步刷新。',
+        renameHint: '只改服务器显示名：内部 ID 与模型 ID 不变。模型显示名由插件自动生成（模型ID-服务器IP-模型端口），无需手动设置；保存后右侧栏与对话栏的模型选择器会同步刷新。',
         serverDisplayName: '服务器显示名称',
-        modelDisplayName: '模型「{{id}}」显示名称',
         cancel: '取消',
         saveRename: '保存重命名',
         renameOk: '已重命名为「{{label}}」',
@@ -241,9 +240,8 @@ window.__ModuleLoader__.load({
         confirmRemove: 'Delete server "{{label}}"?',
         rename: 'Rename',
         renameServerTitle: 'Rename server',
-        renameHint: 'Display names only: internal IDs and model IDs stay the same. The right sidebar and the chat model selector refresh after saving.',
+        renameHint: 'Server display name only: internal IDs and model IDs stay the same. Model display names are generated automatically (model-id-host-port) and are not editable here; the right sidebar and the chat model selector refresh after saving.',
         serverDisplayName: 'Server display name',
-        modelDisplayName: 'Display name of model "{{id}}"',
         cancel: 'Cancel',
         saveRename: 'Save rename',
         renameOk: 'Renamed to "{{label}}"',
@@ -542,10 +540,25 @@ window.__ModuleLoader__.load({
       try { return new URL(base).host } catch (error) { return base }
     }
 
-    /** Prefer the configured display name for a model id; fall back to the id. */
+    /** Uniform auto display name: 模型ID-服务器IP-远端模型端口 (never user-edited). */
     function modelDisplayName(server, id) {
-      const model = (server.models ?? []).find(m => m.id === id)
-      return model && model.name !== '' ? model.name : id
+      let host = ''
+      let port = ''
+      if (server.connection === 'ssh') {
+        host = server.sshHost || ''
+        port = String(server.remotePort ?? '')
+      } else {
+        const base = server.baseUrl || server.remoteBaseURL || ''
+        try {
+          const url = new URL(base)
+          host = url.hostname
+          port = url.port || (url.protocol === 'https:' ? '443' : '80')
+        } catch (error) {
+          host = base
+        }
+      }
+      const head = host === '' ? id : id + '-' + host
+      return port === '' ? head : head + '-' + port
     }
 
     /** Format a context window (in tokens) as a compact K/M string, e.g. 260096 -> '254K'. */
@@ -678,8 +691,7 @@ window.__ModuleLoader__.load({
           const ok = remote.has(model.id)
           return h('span', { key: model.id, style: styles.modelChip, title: ok ? model.id : t('modelMissing') },
             h('span', { style: { ...styles.modelDot, background: ok ? COLORS.ok : COLORS.secondary } }),
-            model.id,
-            model.name !== '' ? ' · ' + model.name : '',
+            modelDisplayName(server, model.id),
             ok ? '' : '（' + t('modelMissing') + '）')
         }),
         extra.length > 0
@@ -689,9 +701,9 @@ window.__ModuleLoader__.load({
     }
 
     function emptyModel() {
-      // contextWindow/maxTokens are plugin-managed (auto-read from the endpoint),
-      // never part of the form: the host fills safe defaults until a probe lands.
-      return { id: '', name: '' }
+      // id only: contextWindow/maxTokens are auto-read from the endpoint and the
+      // display name is derived (模型ID-服务器IP-端口), so neither is a form field.
+      return { id: '' }
     }
 
     function emptyServer() {
@@ -1174,16 +1186,12 @@ window.__ModuleLoader__.load({
         }
       }
 
-      /** Open the rename dialog for one saved server (display names only). */
+      /** Open the rename dialog for one saved server (server label only). */
       const openRename = (server) => {
         notify('', '')
         setRenaming({
           id: server.id,
           label: server.label || server.id,
-          models: (server.models ?? []).map(model => ({
-            id: model.id,
-            name: model.name || model.id,
-          })),
         })
       }
 
@@ -1193,17 +1201,12 @@ window.__ModuleLoader__.load({
         if (draft === null || renameBusy) return
         const label = String(draft.label ?? '').trim()
         if (label === '') { notify('error', t('renameEmpty')); return }
-        const models = draft.models.map(model => ({
-          id: model.id,
-          name: String(model.name ?? '').trim(),
-        }))
-        if (models.some(model => model.name === '')) { notify('error', t('renameEmpty')); return }
         setRenameBusy(true)
         notify('', '')
         try {
           await request('/rename', {
             method: 'POST',
-            body: JSON.stringify({ id: draft.id, label, models }),
+            body: JSON.stringify({ id: draft.id, label }),
           })
           setRenaming(null)
           await refresh()
@@ -1361,20 +1364,15 @@ window.__ModuleLoader__.load({
         historyBox())
 
       /**
-       * Rename dialog: one field for the server label and one per configured
-       * model. IDs stay fixed (they route requests and selections); only the
-       * display names travel to the host.
+       * Rename dialog: one field for the server label. Model display names are
+       * derived by the plugin (模型ID-服务器IP-端口) and are not editable here;
+       * IDs stay fixed (they route requests and selections).
        */
       const renameDialog = () => {
         const draft = renaming
         if (draft === null) return null
         const patchLabel = value => setRenaming(current => (
           current === null ? current : { ...current, label: value }))
-        const patchModelName = (modelId, value) => setRenaming(current => (
-          current === null ? current : {
-            ...current,
-            models: current.models.map(model => (model.id === modelId ? { ...model, name: value } : model)),
-          }))
         return h('div', {
           style: styles.dialogBackdrop,
           onClick: event => {
@@ -1398,16 +1396,6 @@ window.__ModuleLoader__.load({
                 placeholder: draft.id,
                 disabled: renameBusy,
               })),
-            draft.models.map(model => h(Field, {
-              key: model.id,
-              label: t('modelDisplayName', { id: model.id }),
-            },
-              h(TextInput, {
-                value: model.name,
-                onChange: value => patchModelName(model.id, value),
-                placeholder: model.id,
-                disabled: renameBusy,
-              }))),
             h('div', { style: styles.dialogActions },
               h('button', {
                 style: styles.button,

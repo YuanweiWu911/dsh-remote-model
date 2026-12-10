@@ -465,7 +465,7 @@ function collectInputsByValue(node, value, out = []) {
   return out
 }
 
-await check('rename opens a dialog with the current server and model names', async () => {
+await check('rename opens a dialog with the current server name only', async () => {
   const renameButtons = collectExactClickables(tree, '重命名')
   assert(renameButtons.length === 2, 'expected 2 rename buttons, got ' + renameButtons.length)
   await renameButtons[1].props.onClick()
@@ -474,11 +474,10 @@ await check('rename opens a dialog with the current server and model names', asy
   const text = pageText()
   assert(text.includes('重命名服务器'), 'rename dialog title missing: ' + text.slice(-500))
   assert(text.includes('服务器显示名称'), 'server display-name field missing')
-  assert(text.includes('模型「qwen38」显示名称'), 'model display-name field missing: ' + text.slice(-500))
-  assert(text.includes('模型「qwen4」显示名称'), 'second model field missing')
+  assert(!text.includes('模型「qwen38」显示名称'), 'model display-name fields must be gone: ' + text.slice(-500))
+  assert(!text.includes('模型「qwen4」显示名称'), 'second model field must be gone')
   const values = collectValues(tree)
   assert(values.includes('实验室 4090'), 'server label draft missing: ' + values.join('|'))
-  assert(values.includes('Qwen3.8-27B'), 'model name draft missing: ' + values.join('|'))
 })
 
 await check('rename cancel closes the dialog without posting', async () => {
@@ -510,15 +509,10 @@ await check('rename validates an empty display name', async () => {
   assert(pageText().includes('显示名称不能为空'), 'empty-name error missing: ' + pageText().slice(-500))
 })
 
-await check('rename saves display names through POST /rename and reports success', async () => {
+await check('rename saves the server label through POST /rename and reports success', async () => {
   const labelInput = collectInputsByValue(tree, '   ')[0]
   assert(labelInput, 'draft label input missing after the validation error')
   labelInput.props.onChange({ target: { value: '124 · Qwen3.8-27B (GGUF)' } })
-  await flush()
-  tree = await mount(React.createElement(Section, {}))
-  const modelInput = collectInputsByValue(tree, 'Qwen3.8-27B')[0]
-  assert(modelInput, 'qwen38 name input missing')
-  modelInput.props.onChange({ target: { value: 'Qwen3.8-27B (Q4_K_XL)' } })
   await flush()
   tree = await mount(React.createElement(Section, {}))
   requests.length = 0
@@ -528,9 +522,7 @@ await check('rename saves display names through POST /rename and reports success
   assert(posted, 'no POST /rename; requests: ' + requests.map(request => request.method + ' ' + request.url).join(', '))
   assert(posted.body.id === 'lab124', 'rename target id is ' + posted.body.id)
   assert(posted.body.label === '124 · Qwen3.8-27B (GGUF)', 'rename label is ' + posted.body.label)
-  const names = Object.fromEntries(posted.body.models.map(model => [model.id, model.name]))
-  assert(names.qwen38 === 'Qwen3.8-27B (Q4_K_XL)', 'qwen38 name is ' + names.qwen38)
-  assert(names.qwen4 === 'Qwen4', 'qwen4 name is ' + names.qwen4)
+  assert(posted.body.models === undefined, 'model display names must not be posted: ' + JSON.stringify(posted.body))
   tree = await mount(React.createElement(Section, {}))
   assert(!pageText().includes('重命名服务器'), 'dialog still visible after a successful save')
   assert(pageText().includes('已重命名为「124 · Qwen3.8-27B (GGUF)」'), 'success notice missing: ' + pageText().slice(-400))
@@ -625,10 +617,11 @@ await check('sidebar tab renders the live status list', async () => {
   assert(text.includes('隧道'), 'tab tunnel badge missing: ' + text.slice(0, 300))
   assert((text.match(/模型数：1/g) || []).length === 1, 'demo should list 1 model: ' + text.slice(0, 300))
   assert((text.match(/模型数：2/g) || []).length === 1, 'lab124 should list 2 models: ' + text.slice(0, 300))
-  assert(text.includes('Fake Model') && text.includes('Qwen3.8-27B') && text.includes('Qwen4'), 'available model names missing: ' + text.slice(0, 300))
-  assert(text.includes('Fake Model 上下文：254K'), 'demo model context meta missing: ' + text.slice(0, 400))
-  assert(text.includes('Qwen3.8-27B 上下文：254K'), 'model context meta missing: ' + text.slice(0, 400))
-  assert(text.includes('Qwen4 上下文：254K'), 'second model context meta missing: ' + text.slice(0, 400))
+  assert(text.includes('fake-model-127.0.0.1-18111') && text.includes('qwen38-192.168.182.124-8001')
+    && text.includes('qwen4-192.168.182.124-8001'), 'auto model names missing: ' + text.slice(0, 400))
+  assert(text.includes('fake-model-127.0.0.1-18111 上下文：254K'), 'demo model context meta missing: ' + text.slice(0, 400))
+  assert(text.includes('qwen38-192.168.182.124-8001 上下文：254K'), 'model context meta missing: ' + text.slice(0, 400))
+  assert(text.includes('qwen4-192.168.182.124-8001 上下文：254K'), 'second model context meta missing: ' + text.slice(0, 400))
   assert(!/token\/s/.test(text) && !text.includes('速率'), 'token/s must not render in the sidebar: ' + text.slice(0, 400))
   const metaNode = findByText(tabTree, '上下文：254K')
   assert(metaNode && metaNode.props?.style?.fontWeight === 400 && metaNode.props?.style?.fontSize === 11,
@@ -649,7 +642,7 @@ await check('sidebar tab renders the live status list', async () => {
   const identityNode = findByText(tabTree, 'ywwu@192.168.182.124')
   assert(identityNode && identityNode.props?.style?.fontWeight === 600 && identityNode.props?.style?.fontSize === 14,
     'identity chip should use the same font as the server name: ' + JSON.stringify(identityNode?.props?.style))
-  const modelNameNode = findByText(tabTree, 'Qwen3.8-27B')
+  const modelNameNode = findByText(tabTree, 'qwen38-192.168.182.124-8001')
   assert(modelNameNode?.props?.style?.fontWeight === 600 && modelNameNode?.props?.style?.marginLeft === '2ch',
     'model name should use the badge font and a 2ch indent: ' + JSON.stringify(modelNameNode?.props?.style))
 })
