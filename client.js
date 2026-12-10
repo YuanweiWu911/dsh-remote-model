@@ -80,10 +80,7 @@ window.__ModuleLoader__.load({
         modelsLabel: '模型',
         modelId: '模型 ID',
         modelName: '名称',
-        modelContext: '上下文窗口（自动）',
-        modelContextHint: '插件自动读取远端模型参数（max_model_len）后设置，无需手填',
-        modelMaxTokens: '最大输出（自动）',
-        modelMaxTokensHint: '插件自动读取远端模型参数（max_model_len）后设置，无需手填',
+        modelsAutoHint: '上下文窗口与最大输出由插件探测时自动从远端读取并维护，无需填写。',
         modelSpeed: '速率(token/s)',
         addModel: '添加模型',
         removeModel: '移除',
@@ -242,10 +239,7 @@ window.__ModuleLoader__.load({
         modelsLabel: 'Models',
         modelId: 'Model ID',
         modelName: 'Name',
-        modelContext: 'Context window (auto)',
-        modelContextHint: 'set automatically from the endpoint max_model_len',
-        modelMaxTokens: 'Max output (auto)',
-        modelMaxTokensHint: 'set automatically from the endpoint max_model_len',
+        modelsAutoHint: 'Context window and max output are read from the endpoint automatically; nothing to fill in.',
         modelSpeed: 'Speed (token/s)',
         addModel: 'Add model',
         removeModel: 'Remove',
@@ -703,7 +697,9 @@ window.__ModuleLoader__.load({
     }
 
     function emptyModel() {
-      return { id: '', name: '', contextWindow: 131072, maxTokens: 32768, tokensPerSec: 0 }
+      // contextWindow/maxTokens are plugin-managed (auto-read from the endpoint),
+      // never part of the form: the host fills safe defaults until a probe lands.
+      return { id: '', name: '' }
     }
 
     function emptyServer() {
@@ -803,13 +799,12 @@ window.__ModuleLoader__.load({
 
       return h('div', null,
         h('div', { style: styles.sectionTitle }, t('modelsLabel')),
+        h('div', { style: styles.hint }, t('modelsAutoHint')),
         h('table', { style: styles.modelsTable },
           h('thead', null,
             h('tr', null,
               h('th', { style: styles.th }, t('modelId')),
               h('th', { style: styles.th }, t('modelName')),
-              h('th', { style: styles.th }, t('modelContext')),
-              h('th', { style: styles.th }, t('modelMaxTokens')),
               h('th', { style: styles.th }, ''))),
           h('tbody', null,
             models.map((model, modelIndex) => h('tr', { key: modelIndex },
@@ -825,10 +820,6 @@ window.__ModuleLoader__.load({
                   placeholder: 'Qwen3.8-27B',
                   onChange: value => patchModel(modelIndex, 'name', value),
                 })),
-              h('td', { style: { ...styles.td, color: COLORS.secondary } },
-                h('span', { title: t('modelContextHint') }, String(model.contextWindow))),
-              h('td', { style: { ...styles.td, color: COLORS.secondary } },
-                h('span', { title: t('modelMaxTokensHint') }, String(model.maxTokens))),
               h('td', { style: styles.td },
                 h('button', {
                   style: styles.dangerButton,
