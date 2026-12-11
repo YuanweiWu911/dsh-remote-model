@@ -183,6 +183,23 @@ window.__ModuleLoader__.load({
         saveAndEnable: '保存并启用',
         savedServer: '已添加，provider 已生效',
         testHint: '测试只验证连通性，不会保存配置。',
+        gpuNav: '远程监控',
+        gpuTitle: '远程监控',
+        gpuSubtitle: '4 路 qwen38-gguf 模型 · GPU 利用率与运行状态',
+        gpuIdle: '空闲',
+        gpuBusy: '占用',
+        gpuFault: '故障',
+        gpuVram: '显存',
+        gpuUpdated: '更新于',
+        gpuLoading: '正在采集数据…',
+        gpuNoData: '暂无数据（主机尚未完成首次采集）',
+        gpuPollError: '与主机通信失败，正在重试…',
+        gpuNoGpu: '未映射到 GPU',
+        gpuFooter: '每 5 秒通过 SSH 采集 nvidia-smi 与 llama.cpp /slots。',
+        gpuHistory: '负载历史',
+        gpuVramLine: '显存',
+        gpuUtilLine: 'GPU 利用率',
+        gpuHistoryEmpty: '历史数据积累中…（5 秒采样，最多保留 2 小时）',
       },
       en: {
         nav: 'Remote models',
@@ -334,6 +351,23 @@ window.__ModuleLoader__.load({
         saveAndEnable: 'Save and enable',
         savedServer: 'Added; providers are live',
         testHint: 'Testing only checks connectivity; nothing is saved.',
+        gpuNav: 'Remote monitoring',
+        gpuTitle: 'Remote monitoring',
+        gpuSubtitle: '4 × qwen38-gguf models · GPU utilization and status',
+        gpuIdle: 'idle',
+        gpuBusy: 'busy',
+        gpuFault: 'fault',
+        gpuVram: 'VRAM',
+        gpuUpdated: 'updated',
+        gpuLoading: 'collecting…',
+        gpuNoData: 'no data yet (host has not finished its first poll)',
+        gpuPollError: 'cannot reach the host, retrying…',
+        gpuNoGpu: 'no GPU mapped',
+        gpuFooter: 'Polls nvidia-smi and llama.cpp /slots over SSH every 5 s.',
+        gpuHistory: 'Load history',
+        gpuVramLine: 'VRAM',
+        gpuUtilLine: 'GPU util',
+        gpuHistoryEmpty: 'accumulating history… (5 s samples, up to 2 h kept)',
       },
     }
 
@@ -1450,6 +1484,378 @@ window.__ModuleLoader__.load({
      * readable after the shell installs it; on a fresh boot the plugin fiber
      * may activate first, so defer through ctx.inject when needed.
      */
+    /* GPU load dashboard --------------------------------------------------
+       Ported from the dsh-gpu-dashboard plugin (now retired). Live panel for
+       the lab's two GPU servers (four RTX 4090s, one qwen38-gguf llama.cpp
+       server each on 8001/8002): four donut charts (GPU compute utilization,
+       VRAM in small text) and four indicator lights (idle = green, busy =
+       yellow, fault = red), plus per-model trend charts over up to 2 h. Data
+       comes from the host half: GET /gpu-state (5 s poll) and
+       GET /gpu-history?window=<10m|30m|1h|2h> (30 s poll). */
+    const GPU_POLL_MS = 5000
+    const GPU_HISTORY_POLL_MS = 30000
+    const GPU_HISTORY_WINDOWS = { '10m': 600000, '30m': 1800000, '1h': 3600000, '2h': 7200000 }
+
+    const GPU_COLORS = {
+      text: COLORS.text,
+      secondary: COLORS.secondary,
+      border: COLORS.border,
+      layer: COLORS.layer,
+      track: 'var(--dsw-alias-fill-l2, #e5e7eb)',
+      idle: '#22c55e',
+      busy: '#eab308',
+      fault: '#ef4444',
+      vram: '#3b82f6',
+      util: '#f97316',
+    }
+
+    const GPU_STATE_META = {
+      idle: { key: 'gpuIdle', color: GPU_COLORS.idle },
+      busy: { key: 'gpuBusy', color: GPU_COLORS.busy },
+      fault: { key: 'gpuFault', color: GPU_COLORS.fault },
+    }
+
+    const gpuStyles = {
+      // The tab cell is a bounded flex column whose ancestor clips overflow,
+      // so the panel root must be the scroll container itself: fill the cell
+      // (flex:1 + min-height:0) and scroll its content.
+      wrap: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 10,
+        padding: '2px 0',
+        flex: '1 1 auto',
+        minHeight: 0,
+        overflowY: 'auto',
+        overscrollBehavior: 'contain',
+        boxSizing: 'border-box',
+      },
+      head: { display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' },
+      title: { fontSize: 14, fontWeight: 600, color: GPU_COLORS.text },
+      subtitle: { fontSize: 12, color: GPU_COLORS.secondary },
+      grid: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 10 },
+      card: {
+        border: '1px solid ' + GPU_COLORS.border,
+        borderRadius: 10,
+        background: GPU_COLORS.layer,
+        padding: 10,
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 8,
+      },
+      cardHead: { display: 'flex', alignItems: 'baseline', gap: 6, flexWrap: 'wrap' },
+      cardTitle: { fontSize: 13, fontWeight: 600, color: GPU_COLORS.text },
+      cardSub: { fontSize: 11, color: GPU_COLORS.secondary },
+      cardBody: { display: 'flex', alignItems: 'center', gap: 10 },
+      donutCol: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2, flex: '0 0 auto' },
+      vramText: { fontSize: 11, color: GPU_COLORS.text, whiteSpace: 'nowrap' },
+      utilText: { fontSize: 11, color: GPU_COLORS.secondary, whiteSpace: 'nowrap' },
+      statusCol: { display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 },
+      lightRow: { display: 'flex', alignItems: 'center', gap: 6 },
+      statusText: { fontSize: 12, fontWeight: 600 },
+      detailText: { fontSize: 11, color: GPU_COLORS.secondary, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+      note: { fontSize: 12, color: GPU_COLORS.secondary },
+      footer: { fontSize: 11, color: GPU_COLORS.secondary },
+      updated: { fontSize: 11, color: GPU_COLORS.secondary },
+      historyWrap: { display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 },
+      historyHead: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' },
+      historyTitle: { fontSize: 13, fontWeight: 600, color: GPU_COLORS.text },
+      legend: { display: 'flex', alignItems: 'center', gap: 10, fontSize: 11, color: GPU_COLORS.secondary },
+      legendItem: { display: 'flex', alignItems: 'center', gap: 4 },
+      legendSwatch: { display: 'inline-block', width: 14, height: 3, borderRadius: 2 },
+      windowBtn: {
+        fontSize: 11,
+        padding: '2px 8px',
+        borderRadius: 6,
+        border: '1px solid ' + GPU_COLORS.border,
+        background: 'transparent',
+        color: GPU_COLORS.secondary,
+        cursor: 'pointer',
+      },
+      windowBtnActive: {
+        border: '1px solid ' + GPU_COLORS.vram,
+        color: GPU_COLORS.text,
+        background: 'rgba(59, 130, 246, 0.12)',
+      },
+      chartCard: { border: '1px solid ' + GPU_COLORS.border, borderRadius: 10, background: GPU_COLORS.layer, padding: 8 },
+      chartTitle: { fontSize: 12, fontWeight: 600, color: GPU_COLORS.text, marginBottom: 4 },
+    }
+
+    function GpuIcon(props) {
+      const size = props?.size ?? 16
+      return h('svg', {
+        width: size,
+        height: size,
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        'aria-hidden': true,
+      },
+        h('rect', { x: 2.5, y: 2.5, width: 11, height: 11, rx: 2, stroke: 'currentColor', strokeWidth: 1.3 }),
+        h('rect', { x: 5.5, y: 5.5, width: 5, height: 5, rx: 1, stroke: 'currentColor', strokeWidth: 1.2 }),
+        h('path', { d: 'M6 2.5V1 M8 2.5V1 M10 2.5V1 M6 15v-1.5 M8 15v-1.5 M10 15v-1.5 M2.5 6H1 M2.5 8H1 M2.5 10H1 M15 6h-1.5 M15 8h-1.5 M15 10h-1.5', stroke: 'currentColor', strokeWidth: 1.1, strokeLinecap: 'round' }))
+    }
+
+    /** SVG donut: filled arc = pct of the ring. */
+    function GpuDonut(props) {
+      const size = 76
+      const stroke = 9
+      const r = (size - stroke) / 2
+      const c = 2 * Math.PI * r
+      const pct = Math.min(1, Math.max(0, props.pct ?? 0))
+      const filled = c * pct
+      return h('svg', { width: size, height: size, viewBox: '0 0 ' + size + ' ' + size, role: 'img' },
+        h('circle', { cx: size / 2, cy: size / 2, r, fill: 'none', stroke: props.track, strokeWidth: stroke }),
+        h('circle', {
+          cx: size / 2, cy: size / 2, r, fill: 'none',
+          stroke: props.fill, strokeWidth: stroke,
+          strokeDasharray: filled + ' ' + (c - filled),
+          strokeLinecap: 'round',
+          transform: 'rotate(-90 ' + size / 2 + ' ' + size / 2 + ')',
+        }),
+        h('text', {
+          x: size / 2, y: size / 2, textAnchor: 'middle', dominantBaseline: 'central',
+          fontSize: 15, fontWeight: 600, fill: props.text,
+        }, Math.round(pct * 100) + '%'))
+    }
+
+    function GpuLight(props) {
+      return h('span', {
+        'aria-hidden': true,
+        style: {
+          display: 'inline-block',
+          width: 12,
+          height: 12,
+          borderRadius: '50%',
+          background: props.color,
+          boxShadow: '0 0 8px 1px ' + props.color,
+          flex: '0 0 auto',
+        },
+      })
+    }
+
+    function GpuModelCard(props) {
+      const m = props.model
+      const meta = GPU_STATE_META[m.state] ?? GPU_STATE_META.fault
+      const gpu = m.gpu
+      // Big ring = GPU compute utilization; small text = VRAM usage.
+      const utilPct = gpu && Number.isFinite(gpu.utilPct) ? gpu.utilPct : null
+      const vramPct = gpu && gpu.totalMiB > 0 ? Math.round((gpu.usedMiB / gpu.totalMiB) * 100) : null
+      const title = props.label + (gpu ? ' · GPU' + gpu.index : '')
+      return h('div', { style: gpuStyles.card },
+        h('div', { style: gpuStyles.cardHead },
+          h('span', { style: gpuStyles.cardTitle }, title),
+          h('span', { style: gpuStyles.cardSub }, m.model + ' : ' + m.port)),
+        h('div', { style: gpuStyles.cardBody },
+          h('div', { style: gpuStyles.donutCol },
+            utilPct !== null
+              ? h(GpuDonut, { pct: utilPct / 100, track: GPU_COLORS.track, fill: meta.color, text: GPU_COLORS.text })
+              : h('div', {
+                  style: {
+                    width: 76, height: 76, borderRadius: '50%',
+                    border: '2px dashed ' + GPU_COLORS.border,
+                    display: 'flex', alignItems: 'center', justifyContent: 'center',
+                    fontSize: 10, color: GPU_COLORS.secondary, textAlign: 'center', padding: 6,
+                  },
+                }, t('gpuNoGpu')),
+            h('div', { style: gpuStyles.vramText },
+              gpu ? (gpu.usedMiB / 1024).toFixed(1) + ' / ' + (gpu.totalMiB / 1024).toFixed(1) + ' GB' : '—'),
+            vramPct !== null ? h('div', { style: gpuStyles.utilText }, t('gpuVram') + ' ' + vramPct + '%') : null),
+          h('div', { style: gpuStyles.statusCol },
+            h('div', { style: gpuStyles.lightRow },
+              h(GpuLight, { color: meta.color }),
+              h('span', { style: { ...gpuStyles.statusText, color: meta.color } }, t(meta.key))),
+            m.detail ? h('div', { style: gpuStyles.detailText }, m.detail) : null)))
+    }
+
+    /**
+     * SVG trend chart for one model over a time window.
+     * Two lines: VRAM % (blue) and GPU util % (orange); a thin strip along the
+     * bottom shows the state (idle/busy/fault) of each moment. Lines break
+     * where a value is missing (fault periods).
+     */
+    function GpuTrendChart(props) {
+      const W = 340
+      const H = 120
+      const PAD_L = 30
+      const PAD_R = 8
+      const PAD_T = 10
+      const PAD_B = 22
+      const plotW = W - PAD_L - PAD_R
+      const plotH = H - PAD_T - PAD_B
+      const stripH = 5
+      const data = props.points || []
+      const now = props.now
+      const windowMs = props.windowMs
+      const t0 = now - windowMs
+      const x = (t) => PAD_L + Math.min(1, Math.max(0, (t - t0) / windowMs)) * plotW
+      const y = (pct) => PAD_T + (1 - Math.min(100, Math.max(0, pct)) / 100) * (plotH - stripH - 6)
+
+      const linePath = (key) => {
+        let d = ''
+        let pen = false
+        for (const p of data) {
+          const val = p[key]
+          if (val === null || val === undefined) { pen = false; continue }
+          d += (pen ? 'L' : 'M') + x(p.t).toFixed(1) + ' ' + y(val).toFixed(1)
+          pen = true
+        }
+        return d
+      }
+
+      // Consecutive runs of the same state → bottom strip segments.
+      const runs = []
+      for (const p of data) {
+        const last = runs[runs.length - 1]
+        if (last && last.s === p.s) last.t1 = p.t
+        else runs.push({ s: p.s, t0: p.t, t1: p.t })
+      }
+
+      const fmtHM = (ts) => {
+        try { return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) } catch { return '' }
+      }
+
+      return h('svg', { viewBox: '0 0 ' + W + ' ' + H, style: { width: '100%', height: 'auto', display: 'block' } },
+        [0, 50, 100].map((g) => h('g', { key: 'g' + g },
+          h('line', { x1: PAD_L, y1: y(g), x2: W - PAD_R, y2: y(g), stroke: GPU_COLORS.border, strokeWidth: 1 }),
+          h('text', { x: PAD_L - 4, y: y(g), textAnchor: 'end', dominantBaseline: 'central', fontSize: 9, fill: GPU_COLORS.secondary }, g + '%'))),
+        h('text', { x: PAD_L, y: H - 6, fontSize: 9, fill: GPU_COLORS.secondary }, fmtHM(t0)),
+        h('text', { x: W / 2, y: H - 6, textAnchor: 'middle', fontSize: 9, fill: GPU_COLORS.secondary }, fmtHM(t0 + windowMs / 2)),
+        h('text', { x: W - PAD_R, y: H - 6, textAnchor: 'end', fontSize: 9, fill: GPU_COLORS.secondary }, fmtHM(now)),
+        h('path', { d: linePath('v'), fill: 'none', stroke: GPU_COLORS.vram, strokeWidth: 1.5 }),
+        h('path', { d: linePath('u'), fill: 'none', stroke: GPU_COLORS.util, strokeWidth: 1.5 }),
+        runs.map((r, i) => h('rect', {
+          key: 'r' + i,
+          x: x(r.t0),
+          y: H - PAD_B + 4,
+          width: Math.max(1, x(r.t1) - x(r.t0)),
+          height: stripH,
+          fill: (GPU_STATE_META[r.s] ?? GPU_STATE_META.fault).color,
+          opacity: 0.85,
+        })))
+    }
+
+    /**
+     * The history section: one trend chart per model, fed by
+     * GET /gpu-history?window=<10m|30m|1h|2h> polled every 30 s (the
+     * /gpu-state poll stays lean at 5 s).
+     */
+    function GpuHistoryPanel(props) {
+      const [windowKey, setWindowKey] = React.useState('30m')
+      const [data, setData] = React.useState(null)
+      const [now, setNow] = React.useState(Date.now())
+
+      React.useEffect(() => {
+        let alive = true
+        const load = () => {
+          fetch(API + '/gpu-history?window=' + windowKey)
+            .then((r) => r.json().catch(() => null))
+            .then((payload) => {
+              if (!alive) return
+              if (payload && payload.ok && Array.isArray(payload.series)) {
+                // Normalize {host, port, points}[] into the "host:port" map the
+                // chart loop expects.
+                const map = {}
+                for (const s of payload.series) map[s.host + ':' + s.port] = s.points
+                setData(map)
+                setNow(Date.now())
+              }
+            })
+            .catch(() => {})
+        }
+        load()
+        const timer = setInterval(load, GPU_HISTORY_POLL_MS)
+        return () => { alive = false; clearInterval(timer) }
+      }, [windowKey])
+
+      const models = props.models || []
+      const windowMs = GPU_HISTORY_WINDOWS[windowKey]
+
+      return h('div', { style: gpuStyles.historyWrap },
+        h('div', { style: gpuStyles.historyHead },
+          h('span', { style: gpuStyles.historyTitle }, t('gpuHistory')),
+          h('span', { style: gpuStyles.legend },
+            h('span', { style: gpuStyles.legendItem },
+              h('span', { style: { ...gpuStyles.legendSwatch, background: GPU_COLORS.vram } }), t('gpuVramLine')),
+            h('span', { style: gpuStyles.legendItem },
+              h('span', { style: { ...gpuStyles.legendSwatch, background: GPU_COLORS.util } }), t('gpuUtilLine'))),
+          h('span', { style: { marginLeft: 'auto', display: 'flex', gap: 4 } },
+            Object.keys(GPU_HISTORY_WINDOWS).map((k) => h('button', {
+              key: k,
+              type: 'button',
+              onClick: () => setWindowKey(k),
+              style: { ...gpuStyles.windowBtn, ...(windowKey === k ? gpuStyles.windowBtnActive : {}) },
+            }, k)))),
+        models.map((m) => {
+          const points = (data && data[m.serverHost + ':' + m.port]) || []
+          return h('div', { key: m.serverHost + ':' + m.port, style: gpuStyles.chartCard },
+            h('div', { style: gpuStyles.chartTitle },
+              m.label + (m.gpuIndex !== null && m.gpuIndex !== undefined ? ' · GPU' + m.gpuIndex : '') + ' : ' + m.port),
+            points.length >= 2
+              ? h(GpuTrendChart, { points, now, windowMs })
+              : h('div', { style: { ...gpuStyles.note, padding: '8px 0' } }, t('gpuHistoryEmpty')))
+        }))
+    }
+
+    function GpuDashboard(props) {
+      const [snap, setSnap] = React.useState(null)
+      const [error, setError] = React.useState(null)
+
+      React.useEffect(() => {
+        let alive = true
+        const poll = () => {
+          fetch(API + '/gpu-state', { headers: { 'content-type': 'application/json' } })
+            .then((r) => r.json().catch(() => null))
+            .then((payload) => {
+              if (!alive) return
+              if (payload && payload.ok && payload.snapshot) { setSnap(payload.snapshot); setError(null) }
+              else setError('http')
+            })
+            .catch(() => { if (alive) setError('network') })
+        }
+        poll()
+        const timer = setInterval(poll, GPU_POLL_MS)
+        return () => { alive = false; clearInterval(timer) }
+      }, [])
+
+      const servers = snap && Array.isArray(snap.servers) ? snap.servers : []
+      const cards = []
+      const flatModels = []
+      for (const server of servers) {
+        for (const model of Array.isArray(server.models) ? server.models : []) {
+          cards.push(h(GpuModelCard, {
+            key: server.host + ':' + model.port,
+            model,
+            label: server.label,
+          }))
+          flatModels.push({
+            serverHost: server.host,
+            label: server.label,
+            port: model.port,
+            gpuIndex: model.gpu ? model.gpu.index : null,
+          })
+        }
+      }
+
+      return h('div', { style: gpuStyles.wrap },
+        h('div', { style: gpuStyles.head },
+          h('span', { style: gpuStyles.title }, t('gpuTitle')),
+          h('span', { style: gpuStyles.subtitle }, t('gpuSubtitle'))),
+        error && !snap
+          ? h('div', { style: gpuStyles.note }, error === 'network' ? t('gpuPollError') : t('gpuNoData'))
+          : null,
+        cards.length > 0
+          ? h('div', { style: gpuStyles.grid }, cards)
+          : null,
+        flatModels.length > 0
+          ? h(GpuHistoryPanel, { models: flatModels })
+          : null,
+        snap && snap.ts
+          ? h('div', { style: gpuStyles.updated },
+              t('gpuUpdated') + ' ' + (function () { try { return new Date(snap.ts).toLocaleTimeString() } catch { return '' } })())
+          : null,
+        h('div', { style: gpuStyles.footer }, t('gpuFooter')))
+    }
+
     /**
      * Register the read-only status tab in the right sidebar through the
      * optional dsh-better-sidebar service (`ctx.betterSidebar`). The service is
@@ -1468,17 +1874,21 @@ window.__ModuleLoader__.load({
         }
         if (service && typeof service.registerTab === 'function') {
           try {
+            // The only sidebar tab: the remote monitoring dashboard (GPU
+            // load, ported from dsh-gpu-dashboard). The former "remote
+            // model" status tab was removed in 0.3.0; server management
+            // stays in the Settings section.
             effect(() => service.registerTab({
-              id: 'dsh-remote-model:servers',
-              title: () => t('sidebarTitle'),
-              icon: (size) => h(Icon, { size }),
-              order: 40,
-              component: (props) => h(RemoteServersTab, { visible: props ? props.visible !== false : true }),
+              id: 'dsh-remote-model:gpu',
+              title: () => t('gpuNav'),
+              icon: (size) => h(GpuIcon, { size }),
+              order: 45,
+              component: (props) => h(GpuDashboard, { visible: props ? props.visible !== false : true }),
             }))
-            reportClient('registered:sidebar.tab', null)
+            reportClient('registered:sidebar.gpu-tab', null)
           } catch (error) {
-            console.error('[dsh-remote-model] sidebar tab registration failed', error)
-            reportClient('error:sidebar.tab', {
+            console.error('[dsh-remote-model] sidebar GPU tab registration failed', error)
+            reportClient('error:sidebar.gpu-tab', {
               message: error?.message ?? String(error),
               stack: String(error?.stack ?? '').slice(0, 600),
             })

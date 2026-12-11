@@ -34,8 +34,8 @@ export const inject = ['llm', 'webServer']
 
 const ROUTE_PREFIX = '/dsh-remote-model/api'
 const PROVIDER_PREFIX = 'remote-'
-const USER_AGENT = 'dsh-remote-model/0.2.0'
-const BUILD = '0.2.0+0'
+const USER_AGENT = 'dsh-remote-model/0.3.0'
+const BUILD = '0.3.0+0'
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 
 // Thinking level picker → budget_tokens. The wire protocol (vLLM's Anthropic
@@ -1418,6 +1418,269 @@ function speedView() {
   return speedCache.data
 }
 
+/* ------------------------------------------------------- GPU load monitor */
+// Ported from the dsh-gpu-dashboard plugin (now retired): a live load
+// dashboard for the lab's two GPU servers (four RTX 4090s, one qwen38-gguf
+// llama.cpp server each on ports 8001/8002). The server list is intentionally
+// hardcoded (user decision): the monitor tracks the physical GPUs, not the
+// model-provider configuration in servers.json.
+//
+// Every GPU_POLL_MS the host opens ONE SSH connection per server (password
+// auth, ssh2) and runs a single composite command that collects:
+//   ##GPU      nvidia-smi GPU table (index, name, mem used/total, util, uuid)
+//   ##APP      nvidia-smi compute apps (pid, gpu uuid, mem)
+//   ##PROC     llama-server process lines (pid + --port)
+//   ##S<port>  /slots JSON of each model endpoint (llama.cpp)
+//
+// Status model per model endpoint:
+//   idle   — /slots answered, no slot is_processing   (green)
+//   busy   — /slots answered, some slot is_processing (yellow)
+//   fault  — SSH failed, endpoint silent, or bad JSON (red)
+
+const GPU_POLL_MS = 5000
+const GPU_SSH_TIMEOUT_MS = 8000
+const GPU_CURL_TIMEOUT_S = 3
+const GPU_SSH_USER = 'ywwu'
+const GPU_SSH_PASSWORD = 'wjswyw119'
+const GPU_SSH_PORT = 22
+const GPU_MODEL_NAME = 'qwen38-gguf'
+
+const GPU_SERVERS = [
+  { host: '192.168.182.124', label: '124', ports: [8001, 8002] },
+  { host: '192.168.182.125', label: '125', ports: [8001, 8002] },
+]
+
+// Ring buffer of per-model samples for the trend charts: one point per poll
+// (5 s). 1440 points = 2 h. Point shape: { t, v (VRAM %), u (GPU util %), s }.
+const GPU_HISTORY_MAX_POINTS = 1440
+const GPU_HISTORY_WINDOWS = { '10m': 600000, '30m': 1800000, '1h': 3600000, '2h': 7200000 }
+const gpuHistory = new Map()
+
+function pushGpuHistory(server, model) {
+  const key = server.host + ':' + model.port
+  const gpu = model.gpu
+  const point = {
+    t: Date.now(),
+    v: gpu && gpu.totalMiB > 0 ? Math.round((gpu.usedMiB / gpu.totalMiB) * 100) : null,
+    u: gpu && Number.isFinite(gpu.utilPct) ? gpu.utilPct : null,
+    s: model.state,
+  }
+  const arr = gpuHistory.get(key) ?? []
+  arr.push(point)
+  while (arr.length > GPU_HISTORY_MAX_POINTS) arr.shift()
+  gpuHistory.set(key, arr)
+}
+
+function gpuRemoteCommand(ports) {
+  // NOTE: the ## markers must be quoted — an unquoted # starts a bash comment
+  // and swallows the rest of the line.
+  const parts = [
+    'echo "##GPU"',
+    'nvidia-smi --query-gpu=index,name,memory.used,memory.total,utilization.gpu,gpu_uuid --format=csv,noheader 2>&1',
+    'echo "##APP"',
+    'nvidia-smi --query-compute-apps=pid,gpu_uuid,used_memory --format=csv,noheader 2>&1',
+    'echo "##PROC"',
+    'ps -eo pid,args | grep llama-server | grep -v grep',
+  ]
+  for (const p of ports) {
+    // The trailing `echo` forces a newline: /slots JSON has none, and without
+    // it the next ## marker glues onto the JSON line and breaks parsing.
+    parts.push('echo "##S' + p + '"', 'curl -s -m ' + GPU_CURL_TIMEOUT_S + ' http://127.0.0.1:' + p + '/slots 2>/dev/null', 'echo')
+  }
+  return parts.join('; ')
+}
+
+function gpuSshExec(host, cmd) {
+  return new Promise((resolve) => {
+    const conn = new Client()
+    let settled = false
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      try { conn.end() } catch { /* already closed */ }
+      resolve(value)
+    }
+    const timer = setTimeout(() => finish({ ok: false, error: 'SSH timeout' }), GPU_SSH_TIMEOUT_MS)
+    conn.on('ready', () => {
+      conn.exec(cmd, (err, stream) => {
+        if (err) { clearTimeout(timer); finish({ ok: false, error: err.message }); return }
+        let out = ''
+        stream.on('data', (d) => { out += d })
+        stream.stderr.on('data', (d) => { out += d })
+        stream.on('close', () => { clearTimeout(timer); finish({ ok: true, out }) })
+      })
+    })
+    conn.on('error', (e) => { clearTimeout(timer); finish({ ok: false, error: e.message }) })
+    conn.connect({
+      host,
+      port: GPU_SSH_PORT,
+      username: GPU_SSH_USER,
+      password: GPU_SSH_PASSWORD,
+      readyTimeout: GPU_SSH_TIMEOUT_MS,
+    })
+  })
+}
+
+/** Split "##NAME" sectioned output into { NAME: text }. */
+function parseGpuSections(out) {
+  const sections = {}
+  let current = null
+  for (const line of String(out ?? '').split('\n')) {
+    const m = /^##([A-Z0-9]+)\s*$/.exec(line)
+    if (m) { current = m[1]; sections[current] = []; continue }
+    if (current !== null) sections[current].push(line)
+  }
+  for (const k of Object.keys(sections)) sections[k] = sections[k].join('\n').trim()
+  return sections
+}
+
+/** llama.cpp /slots JSON → { state, detail }. */
+function parseGpuModelStatus(sectionText) {
+  const text = String(sectionText ?? '').trim()
+  if (text === '') return { state: 'fault', detail: 'endpoint unreachable' }
+  try {
+    const data = JSON.parse(text)
+    const slots = Array.isArray(data) ? data : []
+    if (slots.length === 0) return { state: 'fault', detail: 'no slots reported' }
+    const busy = slots.some((s) => s && s.is_processing === true)
+    return { state: busy ? 'busy' : 'idle', detail: busy ? 'processing' : 'ready' }
+  } catch {
+    return { state: 'fault', detail: 'bad endpoint response' }
+  }
+}
+
+async function pollGpuServer(server) {
+  const result = {
+    host: server.host,
+    label: server.label,
+    models: [],
+    error: null,
+  }
+  const r = await gpuSshExec(server.host, gpuRemoteCommand(server.ports))
+  if (!r.ok) {
+    result.error = r.error
+    for (const p of server.ports) {
+      const model = { port: p, model: GPU_MODEL_NAME, state: 'fault', detail: 'ssh: ' + r.error, gpu: null }
+      result.models.push(model)
+      pushGpuHistory(server, model)
+    }
+    return result
+  }
+  const sec = parseGpuSections(r.out)
+
+  // GPU table: index, name, usedMiB, totalMiB, utilPct, uuid
+  // nvidia-smi csv values carry units ("23601 MiB", "0 %") — strip them.
+  const num = (s) => Number(String(s ?? '').replace(/[^0-9.]/g, ''))
+  const gpus = []
+  for (const line of (sec.GPU ?? '').split('\n')) {
+    const parts = line.split(',').map((s) => s.trim())
+    if (parts.length < 6) continue
+    gpus.push({
+      index: num(parts[0]),
+      name: parts[1],
+      usedMiB: num(parts[2]),
+      totalMiB: num(parts[3]),
+      utilPct: num(parts[4]),
+      uuid: parts[5],
+    })
+  }
+  // pid → gpu uuid
+  const pidGpu = new Map()
+  for (const line of (sec.APP ?? '').split('\n')) {
+    const parts = line.split(',').map((s) => s.trim())
+    if (parts.length < 3) continue
+    pidGpu.set(parts[0], parts[1])
+  }
+  // port → pid (from the llama-server --port argument)
+  const portPid = new Map()
+  for (const line of (sec.PROC ?? '').split('\n')) {
+    const m = /^\s*(\d+)\s+(.*)$/.exec(line)
+    if (!m) continue
+    const pm = /--port[ =](\d+)/.exec(m[2])
+    if (pm) portPid.set(pm[1], m[1])
+  }
+
+  for (const p of server.ports) {
+    const status = parseGpuModelStatus(sec['S' + p])
+    const pid = portPid.get(String(p))
+    const uuid = pid ? pidGpu.get(pid) : undefined
+    const gpu = uuid ? gpus.find((g) => g.uuid === uuid) : undefined
+    const model = {
+      port: p,
+      model: GPU_MODEL_NAME,
+      state: status.state,
+      detail: status.detail,
+      gpu: gpu
+        ? { index: gpu.index, name: gpu.name, usedMiB: gpu.usedMiB, totalMiB: gpu.totalMiB, utilPct: gpu.utilPct }
+        : null,
+    }
+    result.models.push(model)
+    pushGpuHistory(server, model)
+  }
+  return result
+}
+
+let gpuSnapshot = { ts: 0, servers: [] }
+let gpuPolling = false
+const gpuLogRing = []
+function gpuLogLine(text) {
+  gpuLogRing.push({ at: Date.now(), text })
+  if (gpuLogRing.length > 200) gpuLogRing.shift()
+}
+
+async function pollGpuAll() {
+  if (gpuPolling) return
+  gpuPolling = true
+  try {
+    const results = await Promise.all(GPU_SERVERS.map(async (s) => {
+      try {
+        return await pollGpuServer(s)
+      } catch (e) {
+        return {
+          host: s.host,
+          label: s.label,
+          error: e?.message ?? String(e),
+          models: s.ports.map((p) => ({ port: p, model: GPU_MODEL_NAME, state: 'fault', detail: String(e?.message ?? e), gpu: null })),
+        }
+      }
+    }))
+    gpuSnapshot = { ts: Date.now(), servers: results }
+  } finally {
+    gpuPolling = false
+  }
+}
+
+// Generation counter + stop flag so a plugin reload or disable retires the
+// previous loop: startGpuLoop() bumps the generation, stopGpuLoop() bumps it
+// too and sets the flag; the older loop's while-condition falls out.
+let gpuLoopGeneration = 0
+let gpuStopped = false
+function startGpuLoop() {
+  gpuStopped = false
+  const generation = ++gpuLoopGeneration
+  const loop = async () => {
+    while (generation === gpuLoopGeneration && !gpuStopped) {
+      try {
+        await pollGpuAll()
+      } catch (error) {
+        gpuLogLine('poll failed: ' + (error?.message ?? error))
+      }
+      // Sleep in small slices so the loop notices a new generation promptly.
+      const deadline = Date.now() + GPU_POLL_MS
+      while (generation === gpuLoopGeneration && !gpuStopped && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 250))
+      }
+    }
+  }
+  const firstPoll = setTimeout(() => { pollGpuAll().catch(() => {}) }, 500)
+  if (typeof firstPoll.unref === 'function') firstPoll.unref()
+  loop().catch((e) => logBoth('gpu poll loop crashed: ' + (e?.message ?? e)))
+}
+function stopGpuLoop() {
+  gpuStopped = true
+  gpuLoopGeneration++
+}
+
 /* ------------------------------------------------------------------- HTTP */
 
 function sendJson(res, status, payload) {
@@ -1568,6 +1831,31 @@ async function handle(req, res) {
         client: clientDiagnostics(),
         clientLog: clientLog.slice(-40),
       })
+    }
+    if (req.method === 'GET' && route === '/gpu-state') {
+      return sendJson(res, 200, { ok: true, snapshot: gpuSnapshot })
+    }
+    if (req.method === 'GET' && route === '/gpu-history') {
+      const windowKey = url.searchParams.get('window') ?? '30m'
+      const spanMs = GPU_HISTORY_WINDOWS[windowKey] ?? GPU_HISTORY_WINDOWS['30m']
+      const since = Date.now() - spanMs
+      const series = []
+      for (const [key, points] of gpuHistory) {
+        const [host, port] = key.split(':')
+        const server = GPU_SERVERS.find((s) => s.host === host)
+        if (!server) continue
+        series.push({
+          host,
+          port: Number(port),
+          label: server.label,
+          points: points.filter((p) => p.t >= since),
+        })
+      }
+      return sendJson(res, 200, { ok: true, window: windowKey, series })
+    }
+    if (req.method === 'POST' && route === '/gpu-refresh') {
+      pollGpuAll().catch((e) => gpuLogLine('manual refresh failed: ' + (e?.message ?? e)))
+      return sendJson(res, 202, { ok: true, queued: true })
     }
     if (req.method === 'POST' && route === '/client-log') {
       const body = await readJson(req)
@@ -1813,6 +2101,10 @@ export function apply(ctx, config) {
     historyPersistDelayMs = Number(overrides.historyPersistMs)
   }
 
+  // The GPU load monitor is independent of the model-provider store: start it
+  // unconditionally so it keeps working even if the store fails to load.
+  startGpuLoop()
+
   const ready = loadStore()
     .then(async () => {
       await loadHistory()
@@ -1849,6 +2141,7 @@ export function apply(ctx, config) {
 
   const dispose = () => {
     stopProber()
+    stopGpuLoop()
     closeAllTunnels()
     ctxRef = null
     eventCtx = null

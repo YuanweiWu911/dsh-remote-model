@@ -1,5 +1,36 @@
 # Changelog — dsh-remote-model
 
+## 0.3.0 — 新增左侧边栏「远程监控」页签（移植自 dsh-gpu-dashboard）
+
+用户要求：把独立插件 dsh-gpu-dashboard 的 GPU 监控功能移植进 dsh-remote-model 的左侧边栏，
+插件升级到 0.3.0（dsh-gpu-dashboard 插件随后停用）；左侧边栏移除「远程模型」状态页签，
+只保留监控页，并改名为「远程监控」。
+
+- 左侧边栏新增「远程监控」页签（order 45），展示实验室两台 GPU 服务器
+  展示实验室两台 GPU 服务器（192.168.182.124 / .125，各 2 路 qwen38-gguf llama.cpp，
+  端口 8001/8002，共 4 张 RTX 4090）的实时负载：
+  - 4 个饼状圆环图：大圆环 = GPU 算力利用率（nvidia-smi utilization.gpu），
+    小字 = 显存占用（GB + 百分比）；
+  - 4 个状态指示灯：空闲 = 绿、占用 = 黄（llama.cpp /slots 有 is_processing）、
+    故障 = 红（SSH 失败 / 端点无响应 / JSON 异常）；
+  - 每模型负载历史趋势图（显存 % 蓝线 + GPU 利用率 % 橙线 + 底部状态条），
+    窗口 10m / 30m / 1h / 2h 可切换，5 秒采样、最多保留 2 小时。
+- 左侧边栏移除「远程模型」状态页签（原 order 40 的 servers tab），
+  侧栏只保留「远程监控」一个页签；服务器管理入口仍在设置页（settings section）。
+- 宿主侧：每 5 秒对每台服务器开一条 SSH 连接（ssh2 密码登录，复用插件既有依赖），
+  执行单条复合命令一次采集 nvidia-smi GPU 表、compute-apps、llama-server 进程
+  （--port 参数）与各端点 /slots；端口 → PID → GPU UUID → 显卡 自动映射；
+  历史环形缓冲 1440 点/模型。采集循环用代际计数 + 停止标志管理，插件重载/停用
+  时旧循环自动退出。
+- 服务器清单按用户决定**硬编码**在宿主侧（监控的是物理 GPU，不跟随
+  servers.json 的 provider 配置；servers.json 中 125:8002 缺失、124:8002 重复的
+  问题不影响监控）。
+- 新增 API：`GET /dsh-remote-model/api/gpu-state`（当前快照）、
+  `GET /dsh-remote-model/api/gpu-history?window=<10m|30m|1h|2h>`（趋势序列）、
+  `POST /dsh-remote-model/api/gpu-refresh`（立即触发一次采集）。
+- 版本号统一升到 0.3.0：package.json、package-lock.json、index.js
+  （USER_AGENT、BUILD=0.3.0+0）。宿主侧改动需重启 DSH 生效；前端刷新页面即可。
+
 ## 0.2.0 — 版本升级（含 0.1.0+31 至 +34 全部改动）
 
 用户要求：插件版本升级为 0.2.0 并重新打包。本版本无新增功能改动，包内容包含 0.1.0+31 至 +34 的全部改动：
