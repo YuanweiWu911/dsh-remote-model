@@ -189,13 +189,15 @@ window.__ModuleLoader__.load({
         gpuIdle: '空闲',
         gpuBusy: '占用',
         gpuFault: '故障',
+        gpuStale: '采样异常',
+        gpuNoSample: '无采样',
         gpuVram: '显存',
         gpuUpdated: '更新于',
         gpuLoading: '正在采集数据…',
         gpuNoData: '暂无数据（主机尚未完成首次采集）',
         gpuPollError: '与主机通信失败，正在重试…',
         gpuNoGpu: '未映射到 GPU',
-        gpuFooter: '每 5 秒通过 SSH 采集 nvidia-smi 与 llama.cpp /slots。',
+        gpuFooter: '每 5 秒通过 SSH 采集 nvidia-smi 与 llama.cpp /slots；灰灯 = 本次采样失败（SSH 握手超时等），不代表 GPU 故障。',
         gpuHistory: '负载历史',
         gpuVramLine: '显存',
         gpuUtilLine: 'GPU 利用率',
@@ -357,13 +359,15 @@ window.__ModuleLoader__.load({
         gpuIdle: 'idle',
         gpuBusy: 'busy',
         gpuFault: 'fault',
+        gpuStale: 'no sample',
+        gpuNoSample: 'no sample',
         gpuVram: 'VRAM',
         gpuUpdated: 'updated',
         gpuLoading: 'collecting…',
         gpuNoData: 'no data yet (host has not finished its first poll)',
         gpuPollError: 'cannot reach the host, retrying…',
         gpuNoGpu: 'no GPU mapped',
-        gpuFooter: 'Polls nvidia-smi and llama.cpp /slots over SSH every 5 s.',
+        gpuFooter: 'Polls nvidia-smi and llama.cpp /slots over SSH every 5 s. Grey = this sample failed (e.g. SSH handshake timeout), not a GPU fault.',
         gpuHistory: 'Load history',
         gpuVramLine: 'VRAM',
         gpuUtilLine: 'GPU util',
@@ -1489,7 +1493,8 @@ window.__ModuleLoader__.load({
        the lab's two GPU servers (four RTX 4090s, one qwen38-gguf llama.cpp
        server each on 8001/8002): four donut charts (GPU compute utilization,
        VRAM in small text) and four indicator lights (idle = green, busy =
-       yellow, fault = red), plus per-model trend charts over up to 2 h. Data
+       yellow, fault = red, stale (sampling gap) = grey), plus per-model trend
+       charts over up to 2 h. Data
        comes from the host half: GET /gpu-state (5 s poll) and
        GET /gpu-history?window=<10m|30m|1h|2h> (30 s poll). */
     const GPU_POLL_MS = 5000
@@ -1505,6 +1510,7 @@ window.__ModuleLoader__.load({
       idle: '#22c55e',
       busy: '#eab308',
       fault: '#ef4444',
+      stale: '#94a3b8',
       vram: '#3b82f6',
       util: '#f97316',
     }
@@ -1513,6 +1519,7 @@ window.__ModuleLoader__.load({
       idle: { key: 'gpuIdle', color: GPU_COLORS.idle },
       busy: { key: 'gpuBusy', color: GPU_COLORS.busy },
       fault: { key: 'gpuFault', color: GPU_COLORS.fault },
+      stale: { key: 'gpuStale', color: GPU_COLORS.stale },
     }
 
     const gpuStyles = {
@@ -1656,7 +1663,7 @@ window.__ModuleLoader__.load({
                     display: 'flex', alignItems: 'center', justifyContent: 'center',
                     fontSize: 10, color: GPU_COLORS.secondary, textAlign: 'center', padding: 6,
                   },
-                }, t('gpuNoGpu')),
+                }, t(m.state === 'stale' ? 'gpuNoSample' : 'gpuNoGpu')),
             h('div', { style: gpuStyles.vramText },
               gpu ? (gpu.usedMiB / 1024).toFixed(1) + ' / ' + (gpu.totalMiB / 1024).toFixed(1) + ' GB' : '—'),
             vramPct !== null ? h('div', { style: gpuStyles.utilText }, t('gpuVram') + ' ' + vramPct + '%') : null),
@@ -1670,8 +1677,8 @@ window.__ModuleLoader__.load({
     /**
      * SVG trend chart for one model over a time window.
      * Two lines: VRAM % (blue) and GPU util % (orange); a thin strip along the
-     * bottom shows the state (idle/busy/fault) of each moment. Lines break
-     * where a value is missing (fault periods).
+     * bottom shows the state (idle/busy/fault/stale) of each moment. Lines
+     * break where a value is missing (stale/fault periods).
      */
     function GpuTrendChart(props) {
       const W = 340

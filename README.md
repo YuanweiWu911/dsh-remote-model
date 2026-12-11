@@ -44,7 +44,7 @@
   单条复合命令，一次采集 nvidia-smi GPU 表、compute-apps、llama-server 进程（--port 参数）
   与各端点 /slots，端口 → PID → GPU UUID → 显卡自动映射。服务器清单按用户决定硬编码在宿主侧
   （监控物理 GPU，不跟随 servers.json 的 provider 配置）。新增 API：`GET /gpu-state`、
-  `GET /gpu-history?window=<10m|30m|1h|2h>`、`POST /gpu-refresh`。
+  `GET /gpu-history?window=<10m|30m|1h|2h>`、`POST /gpu-refresh`。0.3.2 起 SSH 连接按主机复用（keepalive），并新增灰灯「采样异常」：它表示本次 SSH 采样失败（如握手超时），不代表 GPU 硬件故障，不再误报红灯。
 - 模型选择器颜色（0.1.0+22）：对话框输入框的模型选择栏里，远程模型按可用性着色——绿色=
   已激活且远端正在服务，红色=配置存在但当前调不通（vLLM 未启动、隧道断开、远端没有该模型 id
   等）。颜色直接取自状态页的同一份探测结果，每 5 秒刷新；首次探测完成前保持默认颜色，不会先

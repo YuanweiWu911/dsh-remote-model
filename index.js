@@ -34,8 +34,8 @@ export const inject = ['llm', 'webServer']
 
 const ROUTE_PREFIX = '/dsh-remote-model/api'
 const PROVIDER_PREFIX = 'remote-'
-const USER_AGENT = 'dsh-remote-model/0.3.1'
-const BUILD = '0.3.1+0'
+const USER_AGENT = 'dsh-remote-model/0.3.2'
+const BUILD = '0.3.2+0'
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 
 // Thinking level picker → budget_tokens. The wire protocol (vLLM's Anthropic
@@ -1425,20 +1425,22 @@ function speedView() {
 // hardcoded (user decision): the monitor tracks the physical GPUs, not the
 // model-provider configuration in servers.json.
 //
-// Every GPU_POLL_MS the host opens ONE SSH connection per server (password
-// auth, ssh2) and runs a single composite command that collects:
-//   ##GPU      nvidia-smi GPU table (index, name, mem used/total, util, uuid)
-//   ##APP      nvidia-smi compute apps (pid, gpu uuid, mem)
-//   ##PROC     llama-server process lines (pid + --port)
-//   ##S<port>  /slots JSON of each model endpoint (llama.cpp)
-//
-// Status model per model endpoint:
-//   idle   — /slots answered, no slot is_processing   (green)
-//   busy   — /slots answered, some slot is_processing (yellow)
-//   fault  — SSH failed, endpoint silent, or bad JSON (red)
+// The host keeps ONE long-lived SSH connection per server and reuses it for
+// every poll (0.3.2). A poll runs a single compound command that collects the
+// nvidia-smi GPU table, compute-apps, llama-server processes and each
+// endpoint's /slots, so the port -> PID -> GPU UUID -> card mapping needs no
+// extra login. Password auth comes from the constants below.
 
+// The poll period. Each cycle is anchored to its start time, so a fast cycle
+// (the normal case now that the connection is reused) really does run every
+// 5 s instead of drifting to 5 s + handshake time.
 const GPU_POLL_MS = 5000
-const GPU_SSH_TIMEOUT_MS = 8000
+// The lab's sshd needs 0.9-4.1 s to finish the banner + key exchange; 8 s sat
+// right on that edge, so a slow handshake turned the lamp red. The connection
+// is now reused, so this cost is paid once per session instead of every 5 s.
+const GPU_SSH_TIMEOUT_MS = 15000
+const GPU_EXEC_TIMEOUT_MS = 10000
+const GPU_KEEPALIVE_MS = 10000
 const GPU_CURL_TIMEOUT_S = 3
 const GPU_SSH_USER = 'ywwu'
 const GPU_SSH_PASSWORD = 'wjswyw119'
@@ -1539,35 +1541,118 @@ function gpuRemoteCommand(ports) {
   return parts.join('; ')
 }
 
-function gpuSshExec(host, cmd) {
+/* SSH connection reuse ---------------------------------------------------
+   Until 0.3.2 every poll opened a fresh connection per server. With sshd
+   taking 1-4 s for the handshake and an 8 s readyTimeout, a busy or slow host
+   regularly "failed" a poll while its GPUs were perfectly idle, and the
+   failure was painted as a red GPU fault. Keep one connection per host alive
+   and reconnect only after a real failure. */
+const gpuConnections = new Map() // host -> { conn, since }
+const gpuConnecting = new Map() // host -> Promise<{ conn } | { error }>
+
+function dropGpuConnection(host, conn) {
+  const entry = gpuConnections.get(host)
+  if (!entry || (conn && entry.conn !== conn)) return
+  gpuConnections.delete(host)
+  try {
+    conn.end()
+  } catch {
+    /* already closed */
+  }
+}
+
+function openGpuConnection(host) {
   return new Promise((resolve) => {
     const conn = new Client()
     let settled = false
+    let timer = null
+    const finish = (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (error) {
+        dropGpuConnection(host, conn)
+        resolve({ error })
+      } else {
+        gpuConnections.set(host, { conn, since: Date.now() })
+        resolve({ conn })
+      }
+    }
+    timer = setTimeout(() => finish('SSH handshake timeout'), GPU_SSH_TIMEOUT_MS)
+    if (typeof timer.unref === 'function') timer.unref()
+    conn
+      .on('ready', () => finish(null))
+      .on('error', (e) => finish(e.message))
+      .on('close', () => dropGpuConnection(host, conn))
+      .connect({
+        host,
+        port: GPU_SSH_PORT,
+        username: GPU_SSH_USER,
+        password: GPU_SSH_PASSWORD,
+        readyTimeout: GPU_SSH_TIMEOUT_MS,
+        keepaliveInterval: GPU_KEEPALIVE_MS,
+        keepaliveCountMax: 3,
+      })
+  })
+}
+
+// One connection attempt per host at a time: a second caller joins the
+// in-flight handshake instead of racing another one against the same sshd.
+function acquireGpuConnection(host) {
+  const cached = gpuConnections.get(host)
+  if (cached) return Promise.resolve({ conn: cached.conn })
+  const pending = gpuConnecting.get(host)
+  if (pending) return pending
+  const attempt = openGpuConnection(host).finally(() => gpuConnecting.delete(host))
+  gpuConnecting.set(host, attempt)
+  return attempt
+}
+
+function execOnGpuConnection(conn, cmd) {
+  return new Promise((resolve) => {
+    let settled = false
+    let timer = null
     const finish = (value) => {
       if (settled) return
       settled = true
-      try { conn.end() } catch { /* already closed */ }
+      clearTimeout(timer)
       resolve(value)
     }
-    const timer = setTimeout(() => finish({ ok: false, error: 'SSH timeout' }), GPU_SSH_TIMEOUT_MS)
-    conn.on('ready', () => {
-      conn.exec(cmd, (err, stream) => {
-        if (err) { clearTimeout(timer); finish({ ok: false, error: err.message }); return }
-        let out = ''
-        stream.on('data', (d) => { out += d })
-        stream.stderr.on('data', (d) => { out += d })
-        stream.on('close', () => { clearTimeout(timer); finish({ ok: true, out }) })
-      })
-    })
-    conn.on('error', (e) => { clearTimeout(timer); finish({ ok: false, error: e.message }) })
-    conn.connect({
-      host,
-      port: GPU_SSH_PORT,
-      username: GPU_SSH_USER,
-      password: GPU_SSH_PASSWORD,
-      readyTimeout: GPU_SSH_TIMEOUT_MS,
+    timer = setTimeout(() => finish({ ok: false, error: 'SSH exec timeout' }), GPU_EXEC_TIMEOUT_MS)
+    if (typeof timer.unref === 'function') timer.unref()
+    conn.exec(cmd, (err, stream) => {
+      if (err) return finish({ ok: false, error: err.message })
+      let out = ''
+      stream.on('data', (d) => { out += d })
+      stream.stderr.on('data', (d) => { out += d })
+      stream.on('close', () => finish({ ok: true, out }))
+      stream.on('error', (e) => finish({ ok: false, error: e.message }))
     })
   })
+}
+
+// Run ONE command over SSH on the reused connection. A failed exec drops the
+// connection (its state is unknown) and retries once on a fresh one; an auth
+// failure is not retried because it would fail exactly the same way.
+async function gpuSshExec(host, cmd) {
+  let lastError = 'SSH failed'
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const got = await acquireGpuConnection(host)
+    if (!got.conn) {
+      lastError = got.error ?? 'SSH connect failed'
+      if (/authentication/i.test(lastError)) break
+      continue
+    }
+    const result = await execOnGpuConnection(got.conn, cmd)
+    if (result.ok) return result
+    lastError = result.error
+    dropGpuConnection(host, got.conn)
+  }
+  return { ok: false, error: lastError }
+}
+
+function closeGpuConnections() {
+  for (const host of [...gpuConnections.keys()]) dropGpuConnection(host)
 }
 
 /** Split "##NAME" sectioned output into { NAME: text }. */
@@ -1607,9 +1692,12 @@ async function pollGpuServer(server) {
   }
   const r = await gpuSshExec(server.host, gpuRemoteCommand(server.ports))
   if (!r.ok) {
+    // Sampling failed (handshake / exec / auth). That is a monitoring gap, not
+    // a GPU fault: record "stale" so an unreachable monitor never paints the
+    // cards red. Red is reserved for "SSH worked, the endpoint really is down".
     result.error = r.error
     for (const p of server.ports) {
-      const model = { port: p, model: GPU_MODEL_NAME, state: 'fault', detail: 'ssh: ' + r.error, gpu: null }
+      const model = { port: p, model: GPU_MODEL_NAME, state: 'stale', detail: '采样失败: ' + r.error, gpu: null }
       result.models.push(model)
       pushGpuHistory(server, model)
     }
@@ -1671,10 +1759,32 @@ async function pollGpuServer(server) {
 
 let gpuSnapshot = { ts: 0, servers: [] }
 let gpuPolling = false
-const gpuLogRing = []
 function gpuLogLine(text) {
-  gpuLogRing.push({ at: Date.now(), text })
-  if (gpuLogRing.length > 200) gpuLogRing.shift()
+  // Sampling gaps are the whole point of this log: route them through the
+  // plugin log (file + in-memory ring) so a stale/recover transition survives
+  // a reload and shows up in ~/.dsh-remote-model/*.log, not in a ring nobody
+  // reads.
+  logBoth('gpu: ' + text)
+}
+
+// Log only transitions into/out of "stale": idle<->busy flips are chatter, and
+// sample gaps are exactly what this log exists to make visible. Without this a
+// 10-minute outage wrote 120 identical lines.
+function logGpuStateChanges(prev, next) {
+  if (!prev || !Array.isArray(prev.servers)) return
+  const before = new Map()
+  for (const server of prev.servers) {
+    for (const m of server.models ?? []) before.set(server.host + ':' + m.port, m)
+  }
+  for (const server of next) {
+    for (const m of server.models ?? []) {
+      const key = server.host + ':' + m.port
+      const was = before.get(key)?.state ?? null
+      if (was === m.state) continue
+      if (m.state === 'stale') gpuLogLine('sample stale ' + key + (m.detail ? ': ' + m.detail : ''))
+      else if (was === 'stale') gpuLogLine('sample recovered ' + key + ' -> ' + m.state)
+    }
+  }
 }
 
 async function pollGpuAll() {
@@ -1689,10 +1799,11 @@ async function pollGpuAll() {
           host: s.host,
           label: s.label,
           error: e?.message ?? String(e),
-          models: s.ports.map((p) => ({ port: p, model: GPU_MODEL_NAME, state: 'fault', detail: String(e?.message ?? e), gpu: null })),
+          models: s.ports.map((p) => ({ port: p, model: GPU_MODEL_NAME, state: 'stale', detail: String(e?.message ?? e), gpu: null })),
         }
       }
     }))
+    logGpuStateChanges(gpuSnapshot, results)
     gpuSnapshot = { ts: Date.now(), servers: results }
   } finally {
     gpuPolling = false
@@ -1710,6 +1821,7 @@ function startGpuLoop() {
   let cycles = 0
   const loop = async () => {
     while (generation === gpuLoopGeneration && !gpuStopped) {
+      const startedAt = Date.now()
       try {
         await pollGpuAll()
       } catch (error) {
@@ -1719,7 +1831,10 @@ function startGpuLoop() {
       // restart loses at most half a minute of samples.
       if (++cycles % 6 === 0) saveGpuHistory().catch(() => {})
       // Sleep in small slices so the loop notices a new generation promptly.
-      const deadline = Date.now() + GPU_POLL_MS
+      // Anchor the cadence to the cycle start: a poll now finishes in well
+      // under a second, so the effective interval stays 5 s instead of
+      // drifting to 5 s + handshake time (which is how it reached 8-13 s).
+      const deadline = startedAt + GPU_POLL_MS
       while (generation === gpuLoopGeneration && !gpuStopped && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 250))
       }
@@ -1732,6 +1847,7 @@ function startGpuLoop() {
 function stopGpuLoop() {
   gpuStopped = true
   gpuLoopGeneration++
+  closeGpuConnections()
   // Final flush so dispose/reload captures the samples since the last tick.
   saveGpuHistory().catch(() => {})
 }
