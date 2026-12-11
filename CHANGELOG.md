@@ -1,5 +1,18 @@
 # Changelog — dsh-remote-model
 
+## 0.3.1 — 「远程监控」负载历史持久化（跨重载/重启保留）
+
+用户要求：左侧边栏监控页的负载历史应能看到过去的历史记录。此前历史只存内存环形
+缓冲，插件重载或 DSH 重启（模块重新求值）后全部丢失。
+
+- 历史落盘：新增 `gpu-history.json`（dataDir 下，0600，tmp+rename 原子写），
+  每 6 个采集周期（30 秒）自动保存一次，`stopGpuLoop()`（dispose/重载）时再最终
+  落盘一次；异常退出最多丢最近 30 秒采样。
+- 启动恢复：`apply()` 先 `loadGpuHistory()` 再启动采集循环——只保留最近 2 小时
+  （7200000 ms）内的点，损坏文件静默重建。重载/重启后趋势图立即可见之前的数据。
+- 版本号统一升到 0.3.1：package.json、package-lock.json、index.js
+  （USER_AGENT、BUILD=0.3.1+0）。宿主侧改动需重启 DSH 生效；前端刷新页面即可。
+
 ## 0.3.0 — 新增左侧边栏「远程监控」页签（移植自 dsh-gpu-dashboard）
 
 用户要求：把独立插件 dsh-gpu-dashboard 的 GPU 监控功能移植进 dsh-remote-model 的左侧边栏，

@@ -34,8 +34,8 @@ export const inject = ['llm', 'webServer']
 
 const ROUTE_PREFIX = '/dsh-remote-model/api'
 const PROVIDER_PREFIX = 'remote-'
-const USER_AGENT = 'dsh-remote-model/0.3.0'
-const BUILD = '0.3.0+0'
+const USER_AGENT = 'dsh-remote-model/0.3.1'
+const BUILD = '0.3.1+0'
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 
 // Thinking level picker → budget_tokens. The wire protocol (vLLM's Anthropic
@@ -1471,6 +1471,55 @@ function pushGpuHistory(server, model) {
   gpuHistory.set(key, arr)
 }
 
+// Disk persistence for the trend history: a plugin reload or DSH restart
+// re-evaluates this module, which would otherwise wipe the in-memory ring
+// buffers. The file keeps up to the 2 h span so the sidebar can show data
+// from before the last restart.
+const gpuHistoryFile = () => path.join(dataDir, 'gpu-history.json')
+const GPU_HISTORY_SPAN_MS = GPU_HISTORY_WINDOWS['2h']
+
+async function loadGpuHistory() {
+  let raw
+  try {
+    raw = await fsp.readFile(gpuHistoryFile(), 'utf8')
+  } catch (error) {
+    if (error && error.code !== 'ENOENT') logBoth('gpu history load failed: ' + (error.message ?? error))
+    return
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return // corrupt file: start fresh
+  }
+  if (parsed === null || typeof parsed !== 'object') return
+  const data = (parsed.series !== null && typeof parsed.series === 'object') ? parsed.series : parsed
+  const since = Date.now() - GPU_HISTORY_SPAN_MS
+  gpuHistory.clear()
+  for (const [key, points] of Object.entries(data)) {
+    if (!Array.isArray(points)) continue
+    const fresh = points
+      .filter((p) => p !== null && typeof p === 'object' && Number.isFinite(p.t) && p.t >= since)
+      .slice(-GPU_HISTORY_MAX_POINTS)
+    if (fresh.length > 0) gpuHistory.set(key, fresh)
+  }
+}
+
+async function saveGpuHistory() {
+  try {
+    await ensureDir()
+    const payload = {}
+    for (const [key, points] of gpuHistory) {
+      if (Array.isArray(points) && points.length > 0) payload[key] = points
+    }
+    const tmp = gpuHistoryFile() + '.tmp'
+    await fsp.writeFile(tmp, JSON.stringify({ version: 1, series: payload }), { mode: 0o600 })
+    await fsp.rename(tmp, gpuHistoryFile())
+  } catch (error) {
+    logBoth('gpu history save failed: ' + (error.message ?? error))
+  }
+}
+
 function gpuRemoteCommand(ports) {
   // NOTE: the ## markers must be quoted — an unquoted # starts a bash comment
   // and swallows the rest of the line.
@@ -1658,6 +1707,7 @@ let gpuStopped = false
 function startGpuLoop() {
   gpuStopped = false
   const generation = ++gpuLoopGeneration
+  let cycles = 0
   const loop = async () => {
     while (generation === gpuLoopGeneration && !gpuStopped) {
       try {
@@ -1665,6 +1715,9 @@ function startGpuLoop() {
       } catch (error) {
         gpuLogLine('poll failed: ' + (error?.message ?? error))
       }
+      // Persist the trend history every 6 cycles (30 s) so a reload or
+      // restart loses at most half a minute of samples.
+      if (++cycles % 6 === 0) saveGpuHistory().catch(() => {})
       // Sleep in small slices so the loop notices a new generation promptly.
       const deadline = Date.now() + GPU_POLL_MS
       while (generation === gpuLoopGeneration && !gpuStopped && Date.now() < deadline) {
@@ -1679,6 +1732,8 @@ function startGpuLoop() {
 function stopGpuLoop() {
   gpuStopped = true
   gpuLoopGeneration++
+  // Final flush so dispose/reload captures the samples since the last tick.
+  saveGpuHistory().catch(() => {})
 }
 
 /* ------------------------------------------------------------------- HTTP */
@@ -2103,7 +2158,14 @@ export function apply(ctx, config) {
 
   // The GPU load monitor is independent of the model-provider store: start it
   // unconditionally so it keeps working even if the store fails to load.
-  startGpuLoop()
+  // Restore the persisted trend history first so the page shows data from
+  // before the last reload/restart (up to the 2 h span).
+  loadGpuHistory()
+    .then(() => startGpuLoop())
+    .catch((error) => {
+      logBoth('gpu history load failed: ' + (error?.message ?? error))
+      startGpuLoop()
+    })
 
   const ready = loadStore()
     .then(async () => {
