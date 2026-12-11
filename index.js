@@ -34,8 +34,8 @@ export const inject = ['llm', 'webServer']
 
 const ROUTE_PREFIX = '/dsh-remote-model/api'
 const PROVIDER_PREFIX = 'remote-'
-const USER_AGENT = 'dsh-remote-model/0.3.2'
-const BUILD = '0.3.2+0'
+const USER_AGENT = 'dsh-remote-model/0.4.0'
+const BUILD = '0.4.0+0'
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 
 // Thinking level picker → budget_tokens. The wire protocol (vLLM's Anthropic
@@ -929,7 +929,21 @@ function buildMessages(options) {
       if (!block || typeof block !== 'object') continue
       if (message.role === 'user') {
         if (block.type === 'text' && block.text) parts.push({ type: 'text', text: block.text })
-        else if (block.type === 'image') parts.push({ type: 'text', text: '[image omitted: text-only model]' })
+        else if (block.type === 'image') {
+          const src = block.source
+          if (src && typeof src === 'object' && typeof src.data === 'string' && src.data !== '') {
+            parts.push({
+              type: 'image',
+              source: {
+                type: 'base64',
+                media_type: src.media_type || src.mediaType || 'image/png',
+                data: src.data,
+              },
+            })
+          } else {
+            parts.push({ type: 'text', text: '[image omitted: no base64 source]' })
+          }
+        }
         else if (block.type === 'file') parts.push({ type: 'text', text: '[file omitted: text-only model]' })
       } else if (message.role === 'assistant') {
         if (block.type === 'reasoning' && block.text) parts.push({ type: 'thinking', thinking: block.text })

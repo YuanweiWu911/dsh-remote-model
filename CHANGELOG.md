@@ -1,5 +1,20 @@
 # Changelog — dsh-remote-model
 
+## 0.4.0 — 支持图片识别：image block 原样透传给远端多模态模型
+
+此前插件把用户消息里的图片一律替换成占位文本 `[image omitted: text-only model]`，
+即使远端跑的是多模态模型（如 qwen38-gguf）也看不到图片。0.4.0 起 `buildMessages`
+把 DSH 的 image block 按 Anthropic 线格式原样透传：
+
+- 用户消息里的 `{type:'image',source:{type:'base64',data,media_type}}` 直接进入
+  请求体的 `messages[].content[]`；llama.cpp 的 Anthropic 兼容端点（`/v1/messages`）
+  原生支持该格式，加载 qwen38-gguf 后即可识图。
+- 兜底：没有可用 base64 source 的 image block（缺 `source.data`）回退为占位文本
+  `[image omitted: no base64 source]`，避免发出非法请求。
+- 插件只负责字节透传，不做图片压缩/缩放；大图请在发送前自行控制尺寸。
+- 版本号统一升到 0.4.0：package.json、package-lock.json、index.js
+  （USER_AGENT、BUILD=0.4.0+0）。宿主侧改动需重启 DSH 生效；前端刷新页面即可。
+
 ## 0.3.2 — 「远程监控」不再把 SSH 采样超时误报成 GPU 故障
 
 用户反馈：远程监控显示 125 服务器 GPU 状态频繁故障，怀疑是多用户访问冲突。核对历史数据与

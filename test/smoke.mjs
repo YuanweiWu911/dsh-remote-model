@@ -317,6 +317,41 @@ const autoUpstream = requests.find(request => request.url === '/v1/messages')
 assert.ok(autoUpstream !== undefined, 'second upstream request captured')
 assert.equal(JSON.parse(autoUpstream.body).max_tokens, 4096, 'per-model max output is used without an explicit maxTokens')
 
+/* --------------------------------------------- image blocks pass through */
+// A user image block is forwarded as an Anthropic base64 image block — not the
+// "[image omitted: text-only model]" placeholder the old code emitted.
+const imageBlock = {
+  type: 'image',
+  source: {
+    type: 'base64',
+    media_type: 'image/png',
+    data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  },
+}
+requests.length = 0
+for await (const event of adapter.stream({
+  model: 'fake-model',
+  messages: [{ role: 'user', content: [{ type: 'text', text: 'what is this?' }, imageBlock] }],
+})) { /* drain */ }
+const imageUpstream = requests.find(request => request.url === '/v1/messages')
+assert.ok(imageUpstream !== undefined, 'image upstream request captured')
+const imageSent = JSON.parse(imageUpstream.body)
+assert.equal(imageSent.messages[0].content.length, 2, 'text + image blocks sent')
+assert.deepEqual(imageSent.messages[0].content[1], imageBlock, 'image block passed through verbatim')
+assert.equal(JSON.stringify(imageSent).includes('[image omitted'), false, 'image placeholder is gone')
+
+// An image block with no base64 source falls back to a text placeholder.
+requests.length = 0
+for await (const event of adapter.stream({
+  model: 'fake-model',
+  messages: [{ role: 'user', content: [{ type: 'image' }] }],
+})) { /* drain */ }
+const noSourceUpstream = requests.find(request => request.url === '/v1/messages')
+assert.ok(noSourceUpstream !== undefined, 'no-source image upstream request captured')
+const noSourceSent = JSON.parse(noSourceUpstream.body)
+assert.equal(noSourceSent.messages[0].content[0].type, 'text', 'missing source falls back to text')
+assert.match(noSourceSent.messages[0].content[0].text, /no base64 source/)
+
 /* -------------------------------------- thinking level → budget_tokens */
 // budget_tokens is derived from the level picker, clamped to [1024, max_tokens-1].
 async function streamThinking(overrides, options = {}) {
