@@ -104,6 +104,12 @@
 
 装完都要 **重启一次 DSH**。
 
+> **首次安装会多一步授权。** 插件依赖 `ssh2`（可选原生加速 `cpu-features`），pnpm 11 默认拦下
+> 依赖的安装脚本，安装会以 `ERR_PNPM_IGNORED_BUILDS` 结束，插件页同时给出「允许这些脚本并重试」。
+> 点它放行 `ssh2` 与 `cpu-features` 即可（等价于在 profile 的 `pnpm-workspace.yaml` 里写
+> `allowBuilds: { ssh2: true, cpu-features: true }`）。`ssh2` 的安装脚本只探测可选的 CPU 加速
+> 绑定，即使不放行也能用纯 JS 回退，但安装命令本身需要这一步授权才算成功。
+
 ### 本地开发安装
 
 插件已以 bundle 形式装进当前 profile（`~/.dsh/profiles/desktop`，`node_modules/dsh-remote-model`
