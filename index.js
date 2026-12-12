@@ -1786,15 +1786,61 @@ const GPU_SSH_TIMEOUT_MS = 15000
 const GPU_EXEC_TIMEOUT_MS = 10000
 const GPU_KEEPALIVE_MS = 10000
 const GPU_CURL_TIMEOUT_S = 3
-const GPU_SSH_USER = 'ywwu'
-const GPU_SSH_PASSWORD = 'wjswyw119'
-const GPU_SSH_PORT = 22
-const GPU_MODEL_NAME = 'qwen38-gguf'
 
-const GPU_SERVERS = [
-  { host: '192.168.182.124', label: '124', ports: [8001, 8002] },
-  { host: '192.168.182.125', label: '125', ports: [8001, 8002] },
-]
+// Fallback SSH credentials used only when a monitored server entry carries no
+// sshUser / sshPort of its own (defensive; normalised servers always do).
+const GPU_SSH_USER = 'ywwu'
+const GPU_SSH_PORT = 22
+
+/**
+ * Derive the GPU-monitor server list from the model-provider configuration
+ * (store.servers) instead of a hardcoded list. Every SSH-connected server is
+ * grouped by its SSH host, and each host carries the ports (and per-port model
+ * names) of every server that runs on it. This is what lets the monitor track
+ * ALL remote models automatically — add a server in the settings and it shows
+ * up after a reload, with no code change.
+ *
+ * direct-connection servers are skipped: the monitor samples over SSH, so there
+ * is nothing to SSH into for them. Disabled servers are also skipped.
+ *
+ * Returns [{ host, label, sshUser, sshPort, ports: [{ port, model, serverId }] }]
+ */
+function deriveGpuServers() {
+  const byHost = new Map()
+  const hostLabel = new Map()
+  for (const server of store.servers) {
+    if (!server.enabled) continue
+    if (server.connection !== 'ssh') continue
+    if (server.sshHost === '' || server.sshUser === '') continue
+    let entry = byHost.get(server.sshHost)
+    if (!entry) {
+      entry = { host: server.sshHost, label: null, sshUser: server.sshUser, sshPort: server.sshPort, ports: {} }
+      byHost.set(server.sshHost, entry)
+    }
+    const port = server.remotePort
+    if (!(port in entry.ports)) {
+      entry.ports[port] = { port, model: firstModelName(server), serverId: server.id }
+      hostLabel.set(server.sshHost, server.label || server.sshHost)
+    }
+  }
+  const result = []
+  for (const entry of byHost.values()) {
+    const ports = Object.values(entry.ports).sort((a, b) => a.port - b.port)
+    result.push({
+      host: entry.host,
+      label: hostLabel.get(entry.host) || entry.host,
+      sshUser: entry.sshUser,
+      sshPort: entry.sshPort,
+      ports,
+    })
+  }
+  return result
+}
+
+function firstModelName(server) {
+  const m = Array.isArray(server.models) && server.models.length > 0 ? server.models[0] : null
+  return (m && typeof m === 'object' && m.id) ? m.id : 'remote-model'
+}
 
 // Ring buffer of per-model samples for the trend charts: one point per poll
 // (5 s). 1440 points = 2 h. Point shape: { t, v (VRAM %), u (GPU util %), s }.
@@ -1905,7 +1951,13 @@ function dropGpuConnection(host, conn) {
   }
 }
 
-function openGpuConnection(host) {
+function openGpuConnection(host, sshConfig) {
+  // sshConfig: { username, port, password } resolved from the derived server
+  // entries (per-host). Falls back to the module defaults when a host carries
+  // no explicit credentials.
+  const port = (sshConfig && sshConfig.port) || GPU_SSH_PORT
+  const username = (sshConfig && sshConfig.username) || GPU_SSH_USER
+  const password = sshConfig ? sshConfig.password : ''
   return new Promise((resolve) => {
     const conn = new Client()
     let settled = false
@@ -1930,9 +1982,9 @@ function openGpuConnection(host) {
       .on('close', () => dropGpuConnection(host, conn))
       .connect({
         host,
-        port: GPU_SSH_PORT,
-        username: GPU_SSH_USER,
-        password: GPU_SSH_PASSWORD,
+        port,
+        username,
+        password,
         readyTimeout: GPU_SSH_TIMEOUT_MS,
         keepaliveInterval: GPU_KEEPALIVE_MS,
         keepaliveCountMax: 3,
@@ -1942,12 +1994,12 @@ function openGpuConnection(host) {
 
 // One connection attempt per host at a time: a second caller joins the
 // in-flight handshake instead of racing another one against the same sshd.
-function acquireGpuConnection(host) {
+function acquireGpuConnection(host, sshConfig) {
   const cached = gpuConnections.get(host)
   if (cached) return Promise.resolve({ conn: cached.conn })
   const pending = gpuConnecting.get(host)
   if (pending) return pending
-  const attempt = openGpuConnection(host).finally(() => gpuConnecting.delete(host))
+  const attempt = openGpuConnection(host, sshConfig).finally(() => gpuConnecting.delete(host))
   gpuConnecting.set(host, attempt)
   return attempt
 }
@@ -1978,10 +2030,10 @@ function execOnGpuConnection(conn, cmd) {
 // Run ONE command over SSH on the reused connection. A failed exec drops the
 // connection (its state is unknown) and retries once on a fresh one; an auth
 // failure is not retried because it would fail exactly the same way.
-async function gpuSshExec(host, cmd) {
+async function gpuSshExec(host, cmd, sshConfig) {
   let lastError = 'SSH failed'
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const got = await acquireGpuConnection(host)
+    const got = await acquireGpuConnection(host, sshConfig)
     if (!got.conn) {
       lastError = got.error ?? 'SSH connect failed'
       if (/authentication/i.test(lastError)) break
@@ -2034,14 +2086,20 @@ async function pollGpuServer(server) {
     models: [],
     error: null,
   }
-  const r = await gpuSshExec(server.host, gpuRemoteCommand(server.ports))
+  // Resolve this host's SSH credentials from the FIRST server that runs on it
+  // (one SSH host shares one credential set). The connection cache is keyed by
+  // host, so per-host credentials keep the reuse logic intact.
+  const password = server.ports.length > 0 ? await getPassword(server.ports[0].serverId) : ''
+  const sshConfig = { username: server.sshUser, port: server.sshPort, password }
+  const portNumbers = server.ports.map((p) => p.port)
+  const r = await gpuSshExec(server.host, gpuRemoteCommand(portNumbers), sshConfig)
   if (!r.ok) {
     // Sampling failed (handshake / exec / auth). That is a monitoring gap, not
     // a GPU fault: record "stale" so an unreachable monitor never paints the
     // cards red. Red is reserved for "SSH worked, the endpoint really is down".
     result.error = r.error
     for (const p of server.ports) {
-      const model = { port: p, model: GPU_MODEL_NAME, state: 'stale', detail: '采样失败: ' + r.error, gpu: null }
+      const model = { port: p.port, model: p.model, state: 'stale', detail: '采样失败: ' + r.error, gpu: null }
       result.models.push(model)
       pushGpuHistory(server, model)
     }
@@ -2082,13 +2140,13 @@ async function pollGpuServer(server) {
   }
 
   for (const p of server.ports) {
-    const status = parseGpuModelStatus(sec['S' + p])
-    const pid = portPid.get(String(p))
+    const status = parseGpuModelStatus(sec['S' + p.port])
+    const pid = portPid.get(String(p.port))
     const uuid = pid ? pidGpu.get(pid) : undefined
     const gpu = uuid ? gpus.find((g) => g.uuid === uuid) : undefined
     const model = {
-      port: p,
-      model: GPU_MODEL_NAME,
+      port: p.port,
+      model: p.model,
       state: status.state,
       detail: status.detail,
       gpu: gpu
@@ -2135,7 +2193,8 @@ async function pollGpuAll() {
   if (gpuPolling) return
   gpuPolling = true
   try {
-    const results = await Promise.all(GPU_SERVERS.map(async (s) => {
+    const servers = deriveGpuServers()
+    const results = await Promise.all(servers.map(async (s) => {
       try {
         return await pollGpuServer(s)
       } catch (e) {
@@ -2143,7 +2202,7 @@ async function pollGpuAll() {
           host: s.host,
           label: s.label,
           error: e?.message ?? String(e),
-          models: s.ports.map((p) => ({ port: p, model: GPU_MODEL_NAME, state: 'stale', detail: String(e?.message ?? e), gpu: null })),
+          models: s.ports.map((p) => ({ port: p.port, model: p.model, state: 'stale', detail: String(e?.message ?? e), gpu: null })),
         }
       }
     }))
@@ -2354,15 +2413,16 @@ async function handle(req, res) {
       const windowKey = url.searchParams.get('window') ?? '30m'
       const spanMs = GPU_HISTORY_WINDOWS[windowKey] ?? GPU_HISTORY_WINDOWS['30m']
       const since = Date.now() - spanMs
+      const labelByHost = new Map(deriveGpuServers().map((s) => [s.host, s.label]))
       const series = []
       for (const [key, points] of gpuHistory) {
         const [host, port] = key.split(':')
-        const server = GPU_SERVERS.find((s) => s.host === host)
-        if (!server) continue
+        const label = labelByHost.get(host)
+        if (label === undefined) continue
         series.push({
           host,
           port: Number(port),
-          label: server.label,
+          label,
           points: points.filter((p) => p.t >= since),
         })
       }
