@@ -1,8 +1,30 @@
 {
   "name": "dsh-remote-model",
   "version": "0.4.3",
-  "private": true,
   "description": "Remote vLLM (Anthropic-compatible) model provider with an in-UI server manager: SSH password tunnels or direct HTTP.",
+  "license": "MIT",
+  "author": "YuanweiWu911",
+  "homepage": "https://github.com/YuanweiWu911/dsh-remote-model#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YuanweiWu911/dsh-remote-model.git"
+  },
+  "bugs": {
+    "url": "https://github.com/YuanweiWu911/dsh-remote-model/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "vllm",
+    "remote",
+    "ssh",
+    "tunnel",
+    "provider",
+    "anthropic"
+  ],
+  "engines": {
+    "dsh": ">=0.2.1"
+  },
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -11,6 +33,7 @@
     "./locale/zh.json": "./locale/zh.json",
     "./locale/en.json": "./locale/en.json",
     "./icon": "./icon.svg",
+    "./market": "./index.json",
     "./package.json": "./package.json"
   },
   "files": [
@@ -19,8 +42,10 @@
     "locale",
     "icon.svg",
     "cordis.patch.yml",
+    "index.json",
     "README.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "LICENSE"
   ],
   "dsh": {
     "bundle": {
@@ -35,6 +60,14 @@
         "@deepseek-ai/dsh-client-ui-settings-general"
       ]
     }
+  },
+  "scripts": {
+    "index": "node tools/build-index.mjs",
+    "prepublishOnly": "npm run index"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   },
   "dependencies": {
     "ssh2": "^1.17.0"

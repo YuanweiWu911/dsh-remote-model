@@ -1,0 +1,64 @@
+{
+  "format": 1,
+  "title": {
+    "en": "dsh-remote-model index",
+    "zh": "dsh-remote-model 索引源"
+  },
+  "metadata": {
+    "categories": {
+      "provider": {
+        "title": {
+          "en": "Models & access",
+          "zh": "模型与接入"
+        }
+      }
+    },
+    "labels": {},
+    "sortKeys": {}
+  },
+  "plugins": [
+    {
+      "name": "dsh-remote-model",
+      "title": {
+        "en": "Remote models",
+        "zh": "远程模型"
+      },
+      "description": {
+        "en": "Register remote vLLM servers (Anthropic-compatible) from the Settings page — SSH password tunnels or direct HTTP. Every server and every model becomes its own provider, all usable at the same time.",
+        "zh": "在设置页登记远程 vLLM（Anthropic 兼容）服务器：SSH 密码隧道或直连 HTTP。每台服务器、每个模型各自成为一个 provider，可同时使用。"
+      },
+      "icon": "icon.svg",
+      "author": "YuanweiWu911",
+      "homepage": "https://github.com/YuanweiWu911/dsh-remote-model",
+      "repository": {
+        "url": "https://github.com/YuanweiWu911/dsh-remote-model"
+      },
+      "metadata": {
+        "category": "provider",
+        "keywords": [
+          "vllm",
+          "remote",
+          "ssh",
+          "tunnel",
+          "provider",
+          "远程",
+          "模型"
+        ],
+        "labels": [],
+        "sortKeys": {}
+      },
+      "versions": [
+        {
+          "version": "0.4.3",
+          "publishTimestamp": 1797071467,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.1"
+          }
+        }
+      ]
+    }
+  ]
+}

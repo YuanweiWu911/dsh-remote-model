@@ -92,6 +92,20 @@
 
 ## 安装
 
+包名 `dsh-remote-model`（npm 公开包，MIT 许可）。三种装法任选：
+
+- **插件市场**：设置 → 插件市场 → 发现，搜「dsh-remote-model」或「远程模型」→ 安装 → 重启一次 DSH。
+  市场列表收录需要 PR 合并（通常一天内生效）；收录生效前用下面两种方式。
+- **直接装 npm 包**：在 DSH 的「插件管理」里按包名安装 `dsh-remote-model`，或者等价地
+  `cd ~/.dsh/profiles/desktop && pnpm add dsh-remote-model`。
+- **自己配索引源**（装好官方 `@deepseek-ai/dsh-experimental-plugin-market-bundle` 之后，
+  `cordis.patch.yml` 里 `plugin-market` 的 `indexes` 加一行）：
+  `https://cdn.jsdelivr.net/npm/dsh-remote-model@latest/index.json`。
+
+装完都要 **重启一次 DSH**。
+
+### 本地开发安装
+
 插件已以 bundle 形式装进当前 profile（`~/.dsh/profiles/desktop`，`node_modules/dsh-remote-model`
 是指向本目录的软链接，所以改完代码重启即生效，不用重装）。在新机器上安装时，用 DSH 的
 「插件管理」安装本目录（它会跑 `pnpm add <本目录>` 并把 bundle 行写进 profile），或者等价地：
