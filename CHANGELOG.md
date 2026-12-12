@@ -1,5 +1,11 @@
 # Changelog — dsh-remote-model
 
+## 未发布 — 对话栏右上「远程监控」快捷按钮
+
+对话栏（composer 顶部）右上新增一个与右侧边栏「远程监控」徽标同款的 GPU 图标按钮
+（`conversation.composer.dock` 槽位）：点击即调用 dsh-better-sidebar 打开/聚焦右侧边栏
+的「远程监控」页，省去手动点开侧栏再切页签的步骤。无 dsh-better-sidebar 时按钮保持不可用。
+
 ## 0.4.2 — 链路抖动不再变成用户可见错误：常驻本地转发端 + 断线排队 + 退避重连
 
 用户反馈：左上角偶发红色 `127.0.0.1:<随机端口> · connect-refused ECONNREFUSED ×1`。

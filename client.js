@@ -17,6 +17,12 @@ window.__ModuleLoader__.load({
     const API = '/dsh-remote-model/api'
     const NS = 'dsh-remote-model'
 
+    // Resolved a-synchronously once dsh-better-sidebar injects. Shared between
+    // registerSidebar's useService (which registers the sidebar GPU tab) and
+    // the composer dock button, so a click can openTab the remote-monitoring
+    // page that the tab hosts.
+    let sidebarService = null
+
     // The desktop shell owns the client loader, so a failed registration would
     // otherwise be invisible. Report each stage to the host half; GET /diag on
     // /dsh-remote-model/api then lists what the browser actually reached.
@@ -1607,6 +1613,45 @@ window.__ModuleLoader__.load({
         h('path', { d: 'M6 2.5V1 M8 2.5V1 M10 2.5V1 M6 15v-1.5 M8 15v-1.5 M10 15v-1.5 M2.5 6H1 M2.5 8H1 M2.5 10H1 M15 6h-1.5 M15 8h-1.5 M15 10h-1.5', stroke: 'currentColor', strokeWidth: 1.1, strokeLinecap: 'round' }))
     }
 
+    /**
+     * Composer dock button: a small icon button at the top-right of the
+     * conversation bar that mirrors the right sidebar's GPU (remote-monitoring)
+     * badge. Clicking opens the remote-monitoring page in the right sidebar via
+     * dsh-better-sidebar's openTab. Inert until the sidebar service resolves.
+     */
+    function ComposerDockButton() {
+      const open = () => {
+        const service = sidebarService
+        if (!service || typeof service.openTab !== 'function') return
+        try {
+          // The GPU tab registered by registerSidebar; openTab's id-safety-net
+          // focuses the existing tab when it is already open.
+          service.openTab({ type: 'dsh-remote-model:gpu', title: t('gpuNav') })
+        } catch (error) {
+          console.error('[dsh-remote-model] composer dock open failed', error)
+          reportClient('error:composer.open', { message: error?.message ?? String(error) })
+        }
+      }
+      return h('button', {
+        type: 'button',
+        'aria-label': t('gpuNav'),
+        title: t('gpuNav'),
+        onClick: open,
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: 4,
+          border: 'none',
+          background: 'transparent',
+          borderRadius: 6,
+          color: 'currentColor',
+          cursor: 'pointer',
+          lineHeight: 0,
+        },
+      }, h(GpuIcon, { size: 16 }))
+    }
+
     /** SVG donut: filled arc = pct of the ring. */
     function GpuDonut(props) {
       const size = 76
@@ -1898,6 +1943,7 @@ window.__ModuleLoader__.load({
           return
         }
         done = true
+        sidebarService = service
         stopTimers()
         try {
           // The only sidebar tab: the remote monitoring dashboard (GPU load,
@@ -2061,6 +2107,7 @@ window.__ModuleLoader__.load({
       const slots = ctx.slots
       reportClient('apply', { hasSlots: !!slots, keys: Object.keys(slots ?? {}).slice(0, 8) })
       const definitions = [
+        ['conversation.composer.dock', ComposerDockButton],
         ['settings.section', SettingsSection],
         ['settings.section.icon', Icon],
       ]
