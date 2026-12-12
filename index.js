@@ -34,8 +34,8 @@ export const inject = ['llm', 'webServer']
 
 const ROUTE_PREFIX = '/dsh-remote-model/api'
 const PROVIDER_PREFIX = 'remote-'
-const USER_AGENT = 'dsh-remote-model/0.4.0'
-const BUILD = '0.4.0+0'
+const USER_AGENT = 'dsh-remote-model/0.4.2'
+const BUILD = '0.4.2+0'
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 
 // Thinking level picker → budget_tokens. The wire protocol (vLLM's Anthropic
@@ -198,6 +198,7 @@ function normalizeServer(raw, index) {
   const connection = raw?.connection === 'direct' ? 'direct' : 'ssh'
   const sshPort = Number(raw?.sshPort)
   const remotePort = Number(raw?.remotePort)
+  const localPort = Number(raw?.localPort)
   const temperature = Number(raw?.temperature)
   const models = Array.isArray(raw?.models) && raw.models.length > 0
     ? raw.models.map(normalizeModel)
@@ -213,6 +214,9 @@ function normalizeServer(raw, index) {
     remoteHost: typeof raw?.remoteHost === 'string' && raw.remoteHost.trim() !== '' ? raw.remoteHost.trim() : '127.0.0.1',
     remotePort: Number.isFinite(remotePort) && remotePort > 0 ? Math.round(remotePort) : 8001,
     remoteBaseURL: typeof raw?.remoteBaseURL === 'string' ? raw.remoteBaseURL.trim() : '',
+    // 0 = pick an ephemeral port (still kept for the whole process lifetime);
+    // a fixed port survives DSH restarts and shows up in logs/bookmarks.
+    localPort: Number.isInteger(localPort) && localPort > 0 && localPort < 65536 ? localPort : 0,
     apiKey: typeof raw?.apiKey === 'string' ? raw.apiKey : '',
     thinkingMode: raw?.thinkingMode === 'disabled' ? 'disabled' : raw?.thinkingMode === 'enabled' ? 'enabled' : 'auto',
     thinkingLevel: THINKING_LEVELS.includes(raw?.thinkingLevel) ? raw.thinkingLevel : 'medium',
@@ -380,10 +384,18 @@ function serverName(server) {
 
 /* ---------------------------------------------------------------- tunnels */
 
-/** id -> { status, baseURL, error, since, client, forward, promise } */
+/** id -> { status, baseURL, localPort, error, since, client, localServer, ... } */
 const tunnels = new Map()
 /** id -> timeout handle for a reconnect attempt. */
 const reconnectTimers = new Map()
+/** First reconnect delay; doubles per failed attempt up to `tunnelReconnectMaxMs`. */
+const tunnelReconnectBaseMs = 400
+/** How long a request may sit queued on the local listener while the link is down. */
+let tunnelQueueTimeoutMs = 8000
+/** Upper bound of the exponential reconnect backoff. */
+let tunnelReconnectMaxMs = 8000
+/** How long one model request waits for the link before retrying upstream. */
+let tunnelRetryWaitMs = 15000
 
 /* ------------------------------------------------- health (GUI status) */
 
@@ -584,7 +596,16 @@ async function probeServer(server, force = false) {
       let baseURL
       if (server.connection === 'ssh') {
         if ((await getPassword(server.id)) === '') throw new Error('SSH 密码未设置')
-        baseURL = await ensureTunnel(server)
+        // Probe through the listener: during a flap the health entry should
+        // report the drop reason fast instead of waiting out the SSH timeout.
+        const state = await ensureLocalServer(server)
+        if (state.status !== 'ready') kickTunnel(server.id)
+        try {
+          await waitForReady(server.id, 6000)
+        } catch (error) {
+          throw new Error(state.error ?? error.message)
+        }
+        baseURL = state.baseURL
       } else {
         if (typeof server.remoteBaseURL !== 'string' || !/^https?:\/\//i.test(server.remoteBaseURL)) {
           throw new Error('Base URL 无效')
@@ -741,59 +762,255 @@ function tunnelView(id) {
   return {
     status: state.status,
     baseURL: state.baseURL ?? null,
+    localPort: state.localPort ?? null,
     error: state.error ?? null,
     since: state.since ?? null,
+    drops: state.drops ?? 0,
+    lastDropAt: state.lastDropAt ?? null,
+    reconnecting: state.status === 'connecting' && typeof state.baseURL === 'string',
   }
 }
 
-function teardownTunnel(id, reason) {
+/** One state record per server, kept for the whole plugin lifetime. */
+function tunnelState(id) {
+  let state = tunnels.get(id)
+  if (state === undefined) {
+    state = {
+      status: 'idle',
+      baseURL: null,
+      localPort: null,
+      error: null,
+      since: null,
+      drops: 0,
+      lastDropAt: null,
+      attempt: 0,
+      client: null,
+      localServer: null,
+      remote: null,
+      waiters: new Set(),
+    }
+    tunnels.set(id, state)
+  }
+  return state
+}
+
+function settleWaiters(state, error) {
+  const waiters = Array.from(state.waiters)
+  state.waiters.clear()
+  for (const waiter of waiters) {
+    if (waiter.timer !== undefined) clearTimeout(waiter.timer)
+    if (error === undefined) waiter.resolve()
+    else waiter.reject(error)
+  }
+}
+
+/**
+ * Resolve once the SSH link is ready again. Requests that arrive while the link
+ * is down wait here instead of hitting a closed port (ECONNREFUSED).
+ */
+function waitForReady(id, timeoutMs) {
+  const state = tunnelState(id)
+  if (state.status === 'ready' && state.client !== null) return Promise.resolve()
+  const limit = Math.max(0, Number(timeoutMs) || 0)
+  return new Promise((resolve, reject) => {
+    const waiter = { resolve, reject, timer: undefined }
+    waiter.timer = setTimeout(() => {
+      state.waiters.delete(waiter)
+      reject(new Error('SSH 链路在 ' + limit + 'ms 内没有恢复（本地端口 ' + state.localPort + ' 仍在监听）'))
+    }, limit)
+    state.waiters.add(waiter)
+  })
+}
+
+/**
+ * Drop one server completely: SSH client, loopback listener and state. Used for
+ * a deleted server and for dispose; closeTunnel keeps the listener alive.
+ */
+function releaseTunnel(id) {
+  const timer = reconnectTimers.get(id)
+  if (timer !== undefined) { clearTimeout(timer); reconnectTimers.delete(id) }
   const state = tunnels.get(id)
+  if (state === undefined) return
   tunnels.delete(id)
-  if (state) {
-    try { state.forward?.close() } catch { /* already closed */ }
-    try { state.client?.end() } catch { /* already gone */ }
-  }
-  if (reason) logBoth('tunnel ' + id + ' closed: ' + reason)
+  settleWaiters(state, new Error('tunnel released'))
+  try { state.client?.end() } catch { /* already gone */ }
+  try { state.localServer?.close() } catch { /* already closed */ }
+  logBoth('tunnel ' + id + ' released (local port ' + (state.localPort ?? '—') + ' closed)')
 }
 
+/**
+ * Stop the SSH link but keep the loopback listener: the local port and base URL
+ * stay put across a flap, so the client never sees a refused connection.
+ */
 function closeTunnel(id) {
   const timer = reconnectTimers.get(id)
   if (timer !== undefined) { clearTimeout(timer); reconnectTimers.delete(id) }
-  teardownTunnel(id, 'requested')
+  const state = tunnels.get(id)
+  if (state === undefined) return
+  settleWaiters(state, new Error('tunnel closed'))
+  try { state.client?.end() } catch { /* already gone */ }
+  state.client = null
+  state.remote = null
+  state.attempt = 0
+  state.status = 'idle'
+  state.error = null
+  state.since = null
+  logBoth('tunnel ' + id + ' closed: requested (local port ' + (state.localPort ?? '—') + ' kept)')
 }
 
 function closeAllTunnels() {
-  for (const id of Array.from(tunnels.keys())) closeTunnel(id)
+  for (const id of Array.from(tunnels.keys())) releaseTunnel(id)
   for (const timer of reconnectTimers.values()) clearTimeout(timer)
   reconnectTimers.clear()
 }
 
-function scheduleReconnect(server) {
-  if (reconnectTimers.has(server.id)) return
-  if (findServer(server.id) === undefined) return
-  const delay = 4000
+function scheduleReconnect(id) {
+  if (reconnectTimers.has(id)) return
+  const server = findServer(id)
+  if (server === undefined || server.enabled === false || server.connection !== 'ssh') return
+  const state = tunnelState(id)
+  state.attempt = (state.attempt ?? 0) + 1
+  const base = Math.min(tunnelReconnectMaxMs, tunnelReconnectBaseMs * 2 ** (state.attempt - 1))
+  const delay = Math.max(50, Math.round(base * (0.75 + Math.random() * 0.5)))
   const timer = setTimeout(() => {
-    reconnectTimers.delete(server.id)
-    const current = findServer(server.id)
+    reconnectTimers.delete(id)
+    const current = findServer(id)
     if (current === undefined || current.enabled === false || current.connection !== 'ssh') return
-    ensureTunnel(current).catch(error => logBoth('reconnect ' + server.id + ' failed: ' + error.message))
+    ensureTunnel(current).catch(error => logBoth('reconnect ' + id + ' failed: ' + error.message))
   }, delay)
   if (typeof timer.unref === 'function') timer.unref()
-  reconnectTimers.set(server.id, timer)
+  reconnectTimers.set(id, timer)
 }
 
-/** Open the SSH connection + loopback forward for one server. */
+/**
+ * Create the loopback listener that fronts the SSH link. It is created once per
+ * server and outlives every SSH connection, so the base URL is stable.
+ */
+async function ensureLocalServer(server) {
+  const state = tunnelState(server.id)
+  if (state.localServer !== null) return state
+  const desired = Number.isInteger(server.localPort) && server.localPort > 0 ? server.localPort : 0
+  const listen = (port) => new Promise((resolve, reject) => {
+    const listener = net.createServer(socket => acceptLocal(server.id, socket))
+    const onError = (error) => { listener.removeListener('listening', onListening); reject(error) }
+    const onListening = () => { listener.removeListener('error', onError); resolve(listener) }
+    listener.once('error', onError)
+    listener.once('listening', onListening)
+    listener.listen(port, '127.0.0.1')
+  })
+  let listener
+  try {
+    listener = await listen(desired)
+  } catch (error) {
+    if (desired === 0) throw error
+    logBoth('local port ' + desired + ' unavailable (' + (error.code ?? error.message)
+      + '), falling back to an ephemeral port')
+    listener = await listen(0)
+  }
+  listener.on('error', error => logBoth('local listener ' + server.id + ' error: ' + (error.message ?? error)))
+  // Keep the listener out of the event-loop ref count: it lives as long as the
+  // host process, but must not keep a headless test/tool run alive.
+  if (typeof listener.unref === 'function') listener.unref()
+  state.localServer = listener
+  state.localPort = listener.address().port
+  state.baseURL = 'http://127.0.0.1:' + state.localPort + '/v1'
+  return state
+}
+
+/** Hold an incoming request until the link is up, then pipe it through. */
+function acceptLocal(id, socket) {
+  socket.on('error', () => { /* client vanished while queued */ })
+  if (tunnels.get(id) === undefined) { socket.destroy(); return }
+  socket.pause()
+  kickTunnel(id)
+  bridgeSocket(id, socket, Date.now() + tunnelQueueTimeoutMs, 0)
+}
+
+/**
+ * Pipe one queued socket through the SSH link. The first forwardOut can still
+ * fail on a half-dead link (the SSH transport reports "ready" for up to
+ * keepaliveCountMax × keepaliveInterval after the tunnel went away), so a
+ * failure marks the link dropped and retries once it is back.
+ */
+function bridgeSocket(id, socket, deadline, attempt) {
+  const state = tunnels.get(id)
+  if (state === undefined) { socket.destroy(); return }
+  const remaining = deadline - Date.now()
+  if (remaining <= 0 || attempt > 3) {
+    logBoth('local request on ' + id + ' gave up: ' + (state.error ?? 'SSH 链路未就绪'))
+    socket.destroy()
+    return
+  }
+  waitForReady(id, remaining).then(() => {
+    const client = state.client
+    const remote = state.remote
+    if (client === null || remote === null) { socket.destroy(); return }
+    const retry = (error) => {
+      markDropped(id, client, 'forward failed: ' + (error?.message ?? error))
+      setTimeout(() => bridgeSocket(id, socket, deadline, attempt + 1), 100)
+    }
+    try {
+      client.forwardOut('127.0.0.1', 0, remote.host, remote.port, (error, stream) => {
+        if (error) { retry(error); return }
+        stream.on('error', () => socket.destroy())
+        socket.pipe(stream).pipe(socket)
+        socket.resume()
+      })
+    } catch (error) {
+      retry(error)
+    }
+  }).catch((error) => {
+    logBoth('local request on ' + id + ' gave up: ' + error.message)
+    socket.destroy()
+  })
+}
+
+/**
+ * Mark one SSH link dead (close, error, or a failed forward), keep the local
+ * listener and the base URL, and schedule a fast reconnect.
+ */
+function markDropped(id, client, reason) {
+  const state = tunnels.get(id)
+  if (state === undefined || state.client !== client) return
+  state.client = null
+  state.remote = null
+  state.status = 'connecting'
+  state.error = reason
+  state.drops += 1
+  state.lastDropAt = Date.now()
+  logBoth('tunnel ' + id + ' dropped: ' + reason
+    + ' (local port ' + state.localPort + ' kept, reconnecting)')
+  setHealth(id, { state: 'offline', error: reason, checkedAt: Date.now() })
+  try { client.end() } catch { /* already gone */ }
+  scheduleReconnect(id)
+}
+
+/** Start a connection attempt unless one is already running or the link is up. */
+function kickTunnel(id) {
+  const server = findServer(id)
+  if (server === undefined || server.enabled === false || server.connection !== 'ssh') return
+  const state = tunnels.get(id)
+  if (state !== undefined && (state.status === 'ready' || state.promise !== undefined)) return
+  ensureTunnel(server).catch(() => { /* status and health carry the reason */ })
+}
+
+/** Open the SSH link for one server; the loopback listener is created separately. */
 async function openTunnel(server) {
+  const state = await ensureLocalServer(server)
   const password = await getPassword(server.id)
   if (password === '') {
     throw new Error('服务器「' + serverName(server) + '」还没有保存 SSH 密码，请在上方设置页填写并保存')
   }
+  state.status = 'connecting'
+  state.since = Date.now()
+  const generation = (state.generation ?? 0) + 1
+  state.generation = generation
   const client = new Client()
   await new Promise((resolve, reject) => {
     let settled = false
     const fail = (error) => { if (!settled) { settled = true; reject(error) } }
     client.once('ready', () => { if (!settled) { settled = true; resolve() } })
-    client.once('error', error => fail(new Error('SSH 连接失败：' + (error.message ?? error))))
+    client.on('error', error => fail(new Error('SSH 连接失败：' + (error.message ?? error))))
     try {
       client.connect({
         host: server.sshHost,
@@ -809,66 +1026,51 @@ async function openTunnel(server) {
       fail(new Error('SSH 连接失败：' + (error.message ?? error)))
     }
   })
-  logBoth('ssh ready ' + server.id + ' -> ' + server.sshHost + ':' + server.sshPort)
+  logBoth('ssh ready ' + server.id + ' -> ' + server.sshHost + ':' + server.sshPort
+    + ' (local ' + state.localPort + ')')
 
-  const forward = net.createServer(socket => {
-    socket.on('error', () => { /* client went away */ })
-    client.forwardOut('127.0.0.1', 0, server.remoteHost, server.remotePort, (error, stream) => {
-      if (error) {
-        socket.destroy()
-        return
-      }
-      stream.on('error', () => socket.destroy())
-      socket.pipe(stream).pipe(socket)
-    })
-  })
-  await new Promise((resolve, reject) => {
-    forward.once('error', reject)
-    forward.listen(0, '127.0.0.1', resolve)
-  })
-  const port = forward.address().port
-  const state = {
-    status: 'ready',
-    baseURL: 'http://127.0.0.1:' + port + '/v1',
-    error: null,
-    since: Date.now(),
-    client,
-    forward,
+  if (state.generation !== generation) {
+    // A newer attempt (password change, save, explicit reconnect) superseded us.
+    try { client.end() } catch { /* already gone */ }
+    throw new Error('SSH 连接已被更新的尝试取代')
   }
-  tunnels.set(server.id, state)
+  state.client = client
+  state.remote = { host: server.remoteHost, port: server.remotePort }
+  state.status = 'ready'
+  state.error = null
+  state.since = Date.now()
+  state.attempt = 0
+  settleWaiters(state)
 
-  const drop = (reason) => {
-    const current = tunnels.get(server.id)
-    if (current !== state) return
-    tunnels.delete(server.id)
-    try { forward.close() } catch { /* already closed */ }
-    logBoth('tunnel ' + server.id + ' dropped: ' + reason)
-    const latest = findServer(server.id)
-    tunnels.set(server.id, { status: 'error', error: reason, since: Date.now() })
-    setHealth(server.id, { state: 'offline', error: reason, checkedAt: Date.now() })
-    if (latest !== undefined) scheduleReconnect(latest)
-  }
+  const drop = (reason) => markDropped(server.id, client, reason)
   client.on('close', () => drop('ssh connection closed'))
   client.on('error', error => drop('ssh error: ' + (error.message ?? error)))
 
   return state.baseURL
 }
 
-/** Ensure the tunnel is up and return the base URL for this server. */
+/** Ensure the link is up and return the stable local base URL for this server. */
 async function ensureTunnel(server) {
-  const existing = tunnels.get(server.id)
-  if (existing?.status === 'ready' && typeof existing.baseURL === 'string') return existing.baseURL
-  if (existing?.promise !== undefined) return existing.promise
-  tunnels.set(server.id, { status: 'connecting', since: Date.now() })
-  const promise = openTunnel(server).catch(error => {
-    tunnels.set(server.id, { status: 'error', error: error.message ?? String(error), since: Date.now() })
+  const state = tunnelState(server.id)
+  if (state.status === 'ready' && state.client !== null) return state.baseURL
+  if (state.promise !== undefined) return state.promise
+  // Register the in-flight promise synchronously: concurrent callers (a queued
+  // request, the prober, a reconnect timer) must share one SSH handshake.
+  const promise = (async () => {
+    await ensureLocalServer(server)
+    return openTunnel(server)
+  })().catch(error => {
+    state.error = error.message ?? String(error)
+    // Missing credentials are terminal; anything else keeps retrying while the
+    // listener queues requests.
+    state.status = /还没有保存 SSH 密码/.test(state.error) ? 'error' : 'connecting'
+    setHealth(server.id, { state: 'offline', error: state.error, checkedAt: Date.now() })
+    if (state.status === 'connecting') scheduleReconnect(server.id)
     throw error
   }).finally(() => {
-    const current = tunnels.get(server.id)
-    if (current?.promise !== undefined) delete current.promise
+    if (state.promise === promise) delete state.promise
   })
-  const current = tunnels.get(server.id)
-  if (current) current.promise = promise
+  state.promise = promise
   return promise
 }
 
@@ -880,7 +1082,9 @@ async function baseURLOf(server) {
     }
     return server.remoteBaseURL.replace(/\/+$/, '')
   }
-  return ensureTunnel(server)
+  const state = await ensureLocalServer(server)
+  if (state.status !== 'ready') kickTunnel(server.id)
+  return state.baseURL
 }
 
 /* ------------------------------------------------------ Anthropic protocol */
@@ -895,6 +1099,103 @@ function blocksToText(blocks) {
     if (block.type === 'file') return '[file]'
     return ''
   }).filter(Boolean).join('\n')
+}
+
+/**
+ * DSH hands adapters an `ImageBlock` that carries only an attachment reference
+ * (`{ type: 'image', attachment: ImageAttachmentRef }`); the bytes live in the
+ * attachment store. This plugin used to read `block.source`, a field that only
+ * exists on its own wire shape, so every image degraded to a text placeholder
+ * before reaching the endpoint. Resolving here — asynchronously, before the
+ * HTTP body is built — is the same route the built-in adapters take
+ * (dsh-llm-deepseek/src/images.ts `readImageRequest` → base64).
+ */
+const IMAGE_MEDIA_FALLBACK = 'image/png'
+const IMAGE_BYTES_FALLBACK = 4 * 1024 * 1024
+
+function imageRequestTargetFor(ref) {
+  return {
+    width: Number.isSafeInteger(ref?.width) && ref.width > 0 ? ref.width : 1024,
+    height: Number.isSafeInteger(ref?.height) && ref.height > 0 ? ref.height : 1024,
+    maxBytes: Number.isSafeInteger(ref?.bytes) && ref.bytes > 0 ? ref.bytes : IMAGE_BYTES_FALLBACK,
+  }
+}
+
+/** A visible statement that a picture was NOT sent — never a silent drop. */
+function imagePlaceholder(ref, reason) {
+  const id = typeof ref?.attachmentId === 'string' ? ref.attachmentId.slice(0, 12) : ''
+  return '[image not sent: ' + reason + ']' + (id === '' ? '' : ' (attachment ' + id + ')')
+}
+
+async function resolveWireImages(messages, signal) {
+  if (!Array.isArray(messages) || messages.length === 0) return messages
+  const service = attachmentServiceOf()
+  const versions = new Map()
+  let changed = false
+  const resolved = []
+  for (const message of messages) {
+    if (!message || typeof message !== 'object' || message.role !== 'user' || !Array.isArray(message.content)) {
+      resolved.push(message)
+      continue
+    }
+    let touched = false
+    const content = []
+    for (const block of message.content) {
+      if (!block || typeof block !== 'object' || block.type !== 'image') {
+        content.push(block)
+        continue
+      }
+      touched = true
+      const ref = block.attachment
+      if (block.offloaded === true) {
+        content.push({ type: 'text', text: imagePlaceholder(ref, 'dropped by context compaction') })
+        continue
+      }
+      if (ref === undefined || ref === null || typeof ref.attachmentId !== 'string') {
+        content.push({ type: 'text', text: imagePlaceholder(ref, 'no attachment reference') })
+        continue
+      }
+      if (typeof service?.readImageRequest !== 'function') {
+        // Never silent: an unresolvable store is the difference between "the
+        // model cannot see this" and "the request was malformed".
+        logBoth('image ' + ref.attachmentId + ' not sent: attachment service unavailable')
+        content.push({ type: 'text', text: imagePlaceholder(ref, 'attachment service unavailable') })
+        continue
+      }
+      try {
+        // One read per attachment per request: the same picture can appear in
+        // several history messages, and the wire body repeats each occurrence.
+        let version = versions.get(ref.attachmentId)
+        if (version === undefined) {
+          version = await service.readImageRequest(ref, imageRequestTargetFor(ref), signal)
+          versions.set(ref.attachmentId, version)
+        }
+        if (!(version?.data instanceof Uint8Array) || version.data.length === 0) {
+          content.push({ type: 'text', text: imagePlaceholder(ref, 'empty image data') })
+          continue
+        }
+        const mediaType = typeof version.mediaType === 'string' && version.mediaType !== ''
+          ? version.mediaType
+          : (typeof ref.mediaType === 'string' && ref.mediaType !== '' ? ref.mediaType : IMAGE_MEDIA_FALLBACK)
+        content.push({
+          type: 'image',
+          source: { type: 'base64', media_type: mediaType, data: Buffer.from(version.data).toString('base64') },
+        })
+      } catch (error) {
+        if (error?.name === 'AbortError') throw error
+        const detail = String(error?.message ?? error)
+        logBoth('image ' + ref.attachmentId + ' resolve failed: ' + detail)
+        content.push({ type: 'text', text: imagePlaceholder(ref, 'attachment unreadable: ' + detail.slice(0, 120)) })
+      }
+    }
+    if (!touched) {
+      resolved.push(message)
+      continue
+    }
+    changed = true
+    resolved.push({ ...message, content })
+  }
+  return changed ? resolved : messages
 }
 
 function safeJson(text, fallback) {
@@ -941,7 +1242,7 @@ function buildMessages(options) {
               },
             })
           } else {
-            parts.push({ type: 'text', text: '[image omitted: no base64 source]' })
+            parts.push({ type: 'text', text: imagePlaceholder(block.attachment, 'bytes unavailable on this turn') })
           }
         }
         else if (block.type === 'file') parts.push({ type: 'text', text: '[file omitted: text-only model]' })
@@ -1079,19 +1380,29 @@ async function openStream(server, baseURL, options) {
 }
 
 async function* streamServer(server, options) {
+  // Attachments are read before the body is built: the wire shape is base64 and
+  // the store lookup is async (and may re-encode for the requested target).
+  const messages = await resolveWireImages(options.messages, options.signal)
+  if (messages !== options.messages) options = { ...options, messages }
   let baseURL = await baseURLOf(server)
   let response = null
-  for (let attempt = 1; attempt <= 2 && response === null; attempt += 1) {
+  for (let attempt = 1; attempt <= 3 && response === null; attempt += 1) {
     try {
       response = await openStream(server, baseURL, options)
     } catch (error) {
       if (error && error.name === 'AbortError') throw error
-      const retryable = typeof error?.status !== 'number' || error.status === 502 || error.status === 503 || error.status === 504
-      if (attempt === 2 || server.connection !== 'ssh' || !retryable) {
+      const message = String(error?.message ?? error)
+      const retryable = typeof error?.status !== 'number'
+        || error.status === 502 || error.status === 503 || error.status === 504
+        || /ECONNREFUSED|ECONNRESET|EPIPE|socket hang up/i.test(message)
+      if (attempt === 3 || server.connection !== 'ssh' || !retryable) {
         throw describeCallError(server, options, error, baseURL)
       }
-      logBoth('request to ' + server.id + ' failed (' + (error?.message ?? error) + '); rebuilding tunnel')
-      closeTunnel(server.id)
+      logBoth('request to ' + server.id + ' failed (' + message + '); waiting for the link')
+      // The listener stays up across a flap, so waiting for the link (instead
+      // of tearing the tunnel down) usually recovers within a second or two.
+      await waitForReady(server.id, tunnelRetryWaitMs).catch(() => {})
+      kickTunnel(server.id)
       baseURL = await baseURLOf(server)
     }
   }
@@ -1247,6 +1558,10 @@ function createAdapter(serverId) {
       name: modelDisplayName(server, model),
       context: { contextWindow: entry.contextWindow },
       defaultMaxTokens: entry.maxTokens,
+      // Declared so DSH stops treating this route as text-only: without it the
+      // image gate is skipped but the route also never advertises vision, and
+      // images are converted to base64 here (see resolveWireImages).
+      inputModalities: ['text', 'image'],
     }
   }
 
@@ -1258,12 +1573,18 @@ function createAdapter(serverId) {
     providerRetryPolicy() { return undefined },
     imageRequestPricing() { return undefined },
     imageRequestTarget(_provider, _model, image) {
-      return { width: image.width, height: image.height, maxBytes: image.bytes }
+      return imageRequestTargetFor(image)
     },
     async listModels(provider) {
       const server = current()
       if (server === undefined) return []
-      return server.models.map(entry => ({ provider, id: entry.id, name: modelDisplayName(server, entry.id) }))
+      return server.models.map(entry => ({
+        provider,
+        id: entry.id,
+        name: modelDisplayName(server, entry.id),
+        // Mirrors resolveModel so the model picker can show image input.
+        inputModalities: ['text', 'image'],
+      }))
     },
     resolveModel(provider, model) { return resolveModel(provider, model) },
     async prepareCall(provider, model, signal) {
@@ -1355,6 +1676,15 @@ function serviceOf(ctx, name) {
 
 let llmService = null
 let connectionService = null
+// Attachment store, resolved lazily: the service may already be live when
+// `apply` runs, but the model adapter outlives that call and must keep working
+// across a route reload, so nothing is cached until the first image arrives.
+let attachmentService = null
+
+function attachmentServiceOf() {
+  if (attachmentService === null) attachmentService = serviceOf(ctxRef, 'attachments')
+  return attachmentService
+}
 
 /* ---------------------------------------- dsh-context measured model speeds */
 // The dsh-context plugin ("Context Insights") keeps a per-session overview
@@ -2119,11 +2449,14 @@ async function handle(req, res) {
       const before = new Map(store.servers.map(server => [server.id, server]))
       for (const server of incoming) {
         const previous = before.get(server.id)
-        if (previous && JSON.stringify(previous) !== JSON.stringify(server)) closeTunnel(server.id)
+        if (previous && JSON.stringify(previous) !== JSON.stringify(server)) {
+          // Rebuild the listener as well: localPort or the remote endpoint may have changed.
+          releaseTunnel(server.id)
+        }
       }
       for (const id of before.keys()) {
         if (incoming.some(server => server.id === id)) continue
-        closeTunnel(id)
+        releaseTunnel(id)
         releaseServer(id)
         await setPassword(id, '')
       }
@@ -2284,6 +2617,16 @@ export function apply(ctx, config) {
   }
   if (Number.isFinite(overrides.historyPersistMs) && overrides.historyPersistMs >= 0) {
     historyPersistDelayMs = Number(overrides.historyPersistMs)
+  }
+  // Short-link protection knobs (see CHANGELOG 0.4.2).
+  if (Number.isFinite(overrides.queueTimeoutMs) && overrides.queueTimeoutMs >= 0) {
+    tunnelQueueTimeoutMs = Number(overrides.queueTimeoutMs)
+  }
+  if (Number.isFinite(overrides.reconnectMaxMs) && overrides.reconnectMaxMs >= 100) {
+    tunnelReconnectMaxMs = Number(overrides.reconnectMaxMs)
+  }
+  if (Number.isFinite(overrides.retryWaitMs) && overrides.retryWaitMs >= 0) {
+    tunnelRetryWaitMs = Number(overrides.retryWaitMs)
   }
 
   // The GPU load monitor is independent of the model-provider store: start it

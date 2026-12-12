@@ -1,5 +1,57 @@
 # Changelog — dsh-remote-model
 
+## 0.4.2 — 链路抖动不再变成用户可见错误：常驻本地转发端 + 断线排队 + 退避重连
+
+用户反馈：左上角偶发红色 `127.0.0.1:<随机端口> · connect-refused ECONNREFUSED ×1`。
+排查结论：`127.0.0.1:<随机端口>` 只是插件内的本地转发端，真正跨网的是 SSH，
+SSH 又跑在 EasyConnect VPN 里。VPN 抖动若干秒时，已建立的 TCP 映射可能先「假活」
+后「半死」，ssh2 的 keepalive（15s × 3）要 45s 才判定断线；旧实现一旦判定断线就
+`closeTunnel`：关掉本地 listener、清空 baseURL、4s 后才重连——这 4 秒里到达的
+请求会命中已关闭的端口，于是出现 `ECONNREFUSED`。
+
+- 本地转发端改为**每台服务器一个常驻 listener**：固定在 `127.0.0.1:<随机端口>`
+  （命中时进程内唯一，跨重启可变；服务器设置里填 `localPort` 可固定），
+  只有删除服务器 / dispose / 修改该服务器配置时才关闭；SSH 断开**不再**关它。
+- 断线期间到达的请求**排队而非失败**：新连接先 `pause()`，等 SSH 就绪后
+  `forwardOut` 并按原字节流转发；`queueTimeoutMs`（默认 8000）内没恢复才报错。
+- 重连改为带抖动退避：`min(reconnectMaxMs, 400 × 2^(n-1))`，默认 `reconnectMaxMs`
+  8000；恢复后立即冲刷排队的连接。
+- 重连不再经过 `baseURLOf` 重建地址，`baseURL` 与 `localPort` 在断线期间保持不变
+  （DSH 侧同一个 provider 地址始终有效，请求不会被重新路由到别的端口）。
+- `streamServer` 失败重试由 2 次改 3 次，可重试条件追加
+  `ECONNREFUSED / ECONNRESET / EPIPE / socket hang up`，失败后等待
+  `waitForReady`（`retryWaitMs`，默认 15000）后再试，而不是关隧道。
+- 「SSH 报 ready 但链路已半死」的情况：`forwardOut` 失败会 `markDropped` 并重试，
+  `probeServer` 也改走 `waitForReady`，健康页能快速显示断因而不是干等 20s。
+- 状态对外更细：`/state` 的 tunnel 视图新增 `localPort / drops / lastDropAt /
+  reconnecting`；`status` 在重连期间为 `connecting`，`baseURL` 仍可用。
+- 新增可选配置：`queueTimeoutMs`（默认 8000）、`reconnectMaxMs`（默认 8000）、
+  `retryWaitMs`（默认 15000）；服务器级新增可选 `localPort`。
+- 测试：`test/tunnel.mjs` 新增「断线 150ms 窗口内请求仍成功、baseURL/localPort
+  不变」用例；`smoke / naming / client` 通过。
+- 版本号升到 0.4.2：package.json、package-lock.json、index.js（USER_AGENT、BUILD=0.4.2+0）。
+  宿主侧改动需重启 DSH 生效；前端仍是刷新页面即可。宿主配置只有一个可选键，老配置照常可用。
+
+## 0.4.1 — 修复「图片仍然识别不了」：从附件服务读取字节，而不是读不存在的 source
+
+用户反馈 0.4.0 之后发图仍被回复「消息里只有一个图片占位符」。核对 DSH 核心后确认 0.4.0 的
+透传前提是错的：DSH 交给适配器的图片块是 `{type:'image', attachment}`（`ImageAttachmentRef`，
+见 `dsh-llm/src/types.ts`），字节存在附件服务里，消息里根本没有 `block.source`。插件却读
+`block.source.data`，永远拿不到，于是每次都落到占位文本 `[image omitted: no base64 source]`。
+
+- 图片改由 `ctx.attachments.readImageRequest(ref, target, signal)` 异步取字节
+  （与内置 `dsh-llm-deepseek` 的 `prepareImages` 同一路径），在 `streamServer` 建请求体之前
+  替换成 `{type:'image',source:{type:'base64',media_type,data}}`。`target` 沿用原图尺寸与字节数，
+  附件服务命中缓存时不重编码。
+- 失败可见、不再静默：附件被压缩历史丢弃（`offloaded`）、没有附件引用、服务不可用、读取报错
+  各自回退为可读占位文本（`[image not sent: …]`），失败原因同时写入插件日志。
+- `resolveModel` 声明 `inputModalities: ['text','image']`，DSH 不再把该路由当作纯文本模型
+  （此前该路由没有声明模态，图片既不声明支持、也从不真正送出）。
+- 工具结果里的图片本次仍以 `[image]` 文本呈现，未改动。
+- 测试：`test/smoke.mjs` 新增附件桩，覆盖正常解析、compaction 丢弃、读取失败、缺引用四种情况。
+- 版本号升到 0.4.1：package.json、package-lock.json、index.js（USER_AGENT、BUILD=0.4.1+0）。
+  宿主侧改动需重启 DSH 生效。
+
 ## 0.4.0 — 支持图片识别：image block 原样透传给远端多模态模型
 
 此前插件把用户消息里的图片一律替换成占位文本 `[image omitted: text-only model]`，

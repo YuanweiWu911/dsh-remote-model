@@ -95,6 +95,36 @@ const statePayload = {
   providers: ['remote-demo'],
   log: [{ at: Date.now(), text: 'loaded 1 server(s)' }],
 }
+
+// GPU fixtures: four models (two per host, two GPUs per host) and a history
+// series for every host:port. One util sample is null to prove the line
+// breaks instead of interpolating across a sampling gap.
+const gpuSnapshot = {
+  ts: Date.now(),
+  servers: [
+    { host: '192.168.182.124', label: '124', models: [
+      { port: 8001, model: 'qwen38-gguf', state: 'busy', detail: '2 req', gpu: { index: 0, name: 'RTX 4090', usedMiB: 20480, totalMiB: 24564, utilPct: 88 } },
+      { port: 8002, model: 'qwen38-gguf', state: 'idle', detail: '', gpu: { index: 1, name: 'RTX 4090', usedMiB: 1024, totalMiB: 24564, utilPct: 3 } },
+    ] },
+    { host: '192.168.182.125', label: '125', models: [
+      { port: 8001, model: 'qwen38-gguf', state: 'busy', detail: '', gpu: { index: 0, name: 'RTX 4090', usedMiB: 18432, totalMiB: 24564, utilPct: 71 } },
+      { port: 8002, model: 'qwen38-gguf', state: 'busy', detail: '', gpu: { index: 1, name: 'RTX 4090', usedMiB: 8192, totalMiB: 24564, utilPct: 45 } },
+    ] },
+  ],
+}
+const gpuT0 = Date.now()
+const gpuPoints = (base, gapSeries) => [0, 1, 2, 3, 4].map((i) => ({
+  t: gpuT0 - (4 - i) * 15000,
+  v: base + i * 2,
+  u: gapSeries && i === 2 ? null : base + i * 3,
+  s: 'busy',
+}))
+const gpuHistorySeries = [
+  { host: '192.168.182.124', port: 8001, label: '124', points: gpuPoints(40) },
+  { host: '192.168.182.124', port: 8002, label: '124', points: gpuPoints(20) },
+  { host: '192.168.182.125', port: 8001, label: '125', points: gpuPoints(50) },
+  { host: '192.168.182.125', port: 8002, label: '125', points: gpuPoints(30, true) },
+]
 globalThis.fetch = async (url, init = {}) => {
   const target = String(url)
   requests.push({ url: target, method: init.method ?? 'GET', body: init.body ? JSON.parse(init.body) : undefined })
@@ -104,6 +134,8 @@ globalThis.fetch = async (url, init = {}) => {
   if (target.endsWith('/password')) payload = { ok: true }
   if (target.endsWith('/tunnel')) payload = { ok: true, status: 'ready' }
   if (target.endsWith('/history/connect')) payload = { ok: true, results: [{ key: 'k', id: 'demo', ok: true, error: null }] }
+  if (target.includes('/gpu-state')) payload = { ok: true, snapshot: gpuSnapshot }
+  if (target.includes('/gpu-history')) payload = { ok: true, window: '30m', series: gpuHistorySeries }
   return { ok: true, status: 200, json: async () => payload }
 }
 globalThis.setInterval = () => 0
@@ -253,6 +285,15 @@ function collectTypes(node, out = []) {
   return out
 }
 
+function collectNodes(node, predicate, out = []) {
+  if (Array.isArray(node)) { for (const child of node) collectNodes(child, predicate, out); return out }
+  if (!node || typeof node !== 'object') return out
+  if (predicate(node)) out.push(node)
+  const children = Array.isArray(node.props?.children) ? node.props.children : [node.props?.children]
+  for (const child of children) collectNodes(child, predicate, out)
+  return out
+}
+
 function collectValues(node, out = []) {
   if (Array.isArray(node)) { for (const child of node) collectValues(child, out); return out }
   if (!node || typeof node !== 'object') return out
@@ -356,6 +397,12 @@ const fakeCtx = {
     return name === 'betterSidebar' ? fakeBetterSidebar : undefined
   },
   effect(fn) { return fn() },
+  inject(deps, callback) {
+    const scoped = Object.create(this)
+    if (deps.includes('betterSidebar')) scoped.betterSidebar = fakeBetterSidebar
+    callback(scoped)
+    return () => {}
+  },
   slots: {
     inject(name, callback) {
       const value = callback()
@@ -539,66 +586,62 @@ await check('save-and-enable appends exactly one server', async () => {
     'blank model ID should resolve from /test: ' + JSON.stringify(added.models))
 })
 
-await check('apply() registers the right-sidebar tab through betterSidebar', () => {
+await check('apply() registers the right-sidebar GPU tab through betterSidebar', () => {
   assert(sidebarTabs.length === 1, 'expected 1 sidebar tab, got ' + sidebarTabs.length)
   const tab = sidebarTabs[0]
-  assert(tab.id === 'dsh-remote-model:servers', 'tab id is ' + tab.id)
-  assert(tab.title() === '远程模型', 'tab title is ' + tab.title())
+  assert(tab.id === 'dsh-remote-model:gpu', 'tab id is ' + tab.id)
+  assert(tab.title() === '远程监控', 'tab title is ' + tab.title())
   assert(typeof tab.icon === 'function', 'tab icon must be a function of size')
   assert(typeof tab.component === 'function', 'tab has no component')
 })
 
 const Tab = sidebarTabs[0]?.component
 let tabTree = null
-await check('sidebar tab renders the live status list', async () => {
+await check('sidebar tab renders the GPU monitoring dashboard', async () => {
   assert(Tab, 'no sidebar tab component')
   instances.clear()
   tabTree = await mount(React.createElement(Tab, { visible: true }))
   assert(tabTree, 'tab render returned nothing')
   const text = collectText(tabTree).join(' ')
-  assert(text.includes('远程模型'), 'tab title missing: ' + text.slice(0, 200))
-  assert(text.includes('fake-model-127.0.0.1-18111:'), 'tab server label missing: ' + text.slice(0, 300))
-  assert(text.includes('端点'), 'tab endpoint badge missing: ' + text.slice(0, 300))
-  assert(text.includes('隧道'), 'tab tunnel badge missing: ' + text.slice(0, 300))
-  assert((text.match(/模型数：1/g) || []).length === 1, 'demo should list 1 model: ' + text.slice(0, 300))
-  assert((text.match(/模型数：2/g) || []).length === 1, 'lab124 should list 2 models: ' + text.slice(0, 300))
-  assert(text.includes('fake-model-127.0.0.1-18111') && text.includes('qwen38-192.168.182.124-8001')
-    && text.includes('qwen4-192.168.182.124-8001'), 'auto model names missing: ' + text.slice(0, 400))
-  assert(text.includes('fake-model-127.0.0.1-18111 上下文：254K'), 'demo model context meta missing: ' + text.slice(0, 400))
-  assert(text.includes('qwen38-192.168.182.124-8001 上下文：254K'), 'model context meta missing: ' + text.slice(0, 400))
-  assert(text.includes('qwen4-192.168.182.124-8001 上下文：254K'), 'second model context meta missing: ' + text.slice(0, 400))
-  assert(!/token\/s/.test(text) && !text.includes('速率'), 'token/s must not render in the sidebar: ' + text.slice(0, 400))
-  const metaNode = findByText(tabTree, '上下文：254K')
-  assert(metaNode && metaNode.props?.style?.fontWeight === 400 && metaNode.props?.style?.fontSize === 11,
-    'model meta should use the muted style: ' + JSON.stringify(metaNode?.props?.style))
-  const findTitled = (node, substr) => {
-    if (Array.isArray(node)) return node.map(child => findTitled(child, substr)).find(Boolean) ?? null
-    if (!node || typeof node !== 'object') return null
-    if (typeof node.props?.title === 'string' && node.props.title.includes(substr)) return node
-    const children = Array.isArray(node.props?.children) ? node.props.children : [node.props?.children]
-    return children.map(child => findTitled(child, substr)).find(Boolean) ?? null
-  }
-  const modelSpan = findTitled(tabTree, 'qwen38')
-  assert(modelSpan && modelSpan.props.title === 'qwen38', 'model title must be just the model id: ' + JSON.stringify(modelSpan?.props?.title))
-  assert(!findTitled(tabTree, '手动配置') && !findTitled(tabTree, 'dsh-context'), 'speed tooltips must be gone')
-  assert(text.includes('fake-model-127.0.0.1-18111:') && text.includes('qwen38-192.168.182.124-8001:'), 'server name should end with a colon: ' + text.slice(0, 300))
-  assert(text.includes('qwen38-192.168.182.124-8001: ywwu@192.168.182.124'), 'name and identity must be separated by exactly one space: ' + text.slice(0, 300))
-  assert(!text.includes('隧道已通') && !text.includes('模型可调用'), 'sidebar must stay compact: ' + text.slice(0, 300))
-  const identityNode = findByText(tabTree, 'ywwu@192.168.182.124')
-  assert(identityNode && identityNode.props?.style?.fontWeight === 600 && identityNode.props?.style?.fontSize === 14,
-    'identity chip should use the same font as the server name: ' + JSON.stringify(identityNode?.props?.style))
-  // The server title also contains the derived name; match the model row by its meta text.
-  const modelNameNode = findByText(tabTree, 'qwen38-192.168.182.124-8001 上下文：254K')
-  assert(modelNameNode?.props?.style?.fontWeight === 600 && modelNameNode?.props?.style?.marginLeft === '2ch',
-    'model name should use the badge font and a 2ch indent: ' + JSON.stringify(modelNameNode?.props?.style))
+  assert(text.includes('远程监控'), 'GPU tab title missing: ' + text.slice(0, 300))
+  assert(text.includes('GPU 利用率与运行状态'), 'GPU tab subtitle missing: ' + text.slice(0, 300))
+  assert(!text.includes('模型数：'), 'removed server-status list must not render: ' + text.slice(0, 300))
 })
 
-await check('sidebar tab skips fetching while hidden', async () => {
+await check('history draws one util chart and one VRAM chart, four GPU lines each', async () => {
+  instances.clear()
+  requests.length = 0
+  const chartTree = await mount(React.createElement(Tab, { visible: true }))
+  const text = collectText(chartTree).join(' ')
+  assert(text.includes('负载历史'), 'history section title missing')
+  for (const label of ['124 · GPU0', '124 · GPU1', '125 · GPU0', '125 · GPU1']) {
+    assert(text.includes(label), 'legend label missing: ' + label)
+  }
+  const charts = collectNodes(chartTree, (node) => node.type === 'svg' && typeof node.props['aria-label'] === 'string')
+  const util = charts.find((node) => node.props['aria-label'] === 'GPU 利用率')
+  const vram = charts.find((node) => node.props['aria-label'] === '显存占用')
+  assert(util, 'GPU util chart missing')
+  assert(vram, 'VRAM chart missing')
+  const strokes = (svg) => collectNodes(svg, (node) => node.type === 'path').map((path) => path.props.stroke)
+  for (const color of ['#dc2626', '#eab308', '#2563eb', '#16a34a']) {
+    assert(strokes(util).filter((s) => s === color).length === 1, 'util chart missing line ' + color)
+    assert(strokes(vram).filter((s) => s === color).length === 1, 'VRAM chart missing line ' + color)
+  }
+  assert(strokes(util).length === 4, 'expected 4 util lines, got ' + strokes(util).length)
+  assert(strokes(vram).length === 4, 'expected 4 VRAM lines, got ' + strokes(vram).length)
+  // The 125:8002 util series has a null sample: the line must break into two
+  // subpaths instead of drawing across the gap.
+  const gapLine = collectNodes(util, (node) => node.type === 'path' && node.props.stroke === '#16a34a')[0]
+  const moves = String(gapLine.props.d).match(/M/g) ?? []
+  assert(moves.length === 2, 'util gap line should have 2 subpaths, got ' + moves.length)
+})
+
+await check('sidebar tab skips polling while hidden', async () => {
   instances.clear()
   requests.length = 0
   const hiddenTree = await mount(React.createElement(Tab, { visible: false }))
   assert(hiddenTree, 'hidden tab render returned nothing')
-  assert(!requests.some(request => request.url.endsWith('/state')), 'hidden tab still fetched /state')
+  assert(!requests.some(request => request.url.endsWith('/gpu-state')), 'hidden tab still polled /gpu-state')
 })
 
 await check('refresh status button posts /probe', async () => {

@@ -17,10 +17,13 @@
   （llama.cpp 端点则是 `meta.n_ctx`）维护，0.1.0+23 起新建模型无需手填，0.1.0+25 起新增模型页
   不再显示这两个字段；0.1.0+28 起新增模型页只留一个模型 ID 输入框，0.1.0+31 起该输入框可留空
   ——保存时自动读取端点模型列表并全部接入；0.1.0+33 起该输入框也去掉，保存时始终自动接入端点全部模型）；服务器显示名与模型显示名统一由插件自动生成 `模型ID-服务器IP-远端模型端口`，0.1.0+34 起新增页不再有「显示名称」输入框，「已有模型」页的重命名按钮也已移除（`POST /rename` 仅保留给旧脚本）。
-- 图片识别（0.4.0）：用户消息里的图片不再被替换成占位文本，而是按 Anthropic 线格式
-  （`{type:'image',source:{type:'base64',data,media_type}}`）原样透传给远端；远端跑多模态模型
-  （如 qwen38-gguf / llama.cpp 的 Anthropic 兼容端点）即可识图。缺 base64 source 的图片回退为
-  占位文本；插件不做压缩/缩放，大图请在发送前自行控制尺寸。
+- 图片识别（0.4.1）：用户消息里的图片由插件从 DSH 附件服务读取字节
+  （`attachments.readImageRequest`），按 Anthropic 线格式
+  `{type:'image',source:{type:'base64',data,media_type}}` 发给远端；远端跑多模态模型
+  （如 qwen38-gguf / llama.cpp 的 Anthropic 兼容端点）即可识图。0.4.0 曾误以为 DSH 会直接
+  提供 `block.source`，实际图片块只有 `attachment` 引用，因此 0.4.0 的透传从未生效。
+  附件被压缩历史丢弃或读取失败时回退为 `[image not sent: …]` 占位文本；插件不做压缩/缩放，
+  大图请在发送前自行控制尺寸。远端模型若是纯文本模型，端点会直接报错而不是静默忽略图片。
 - 两种连接方式
   - `ssh`（默认）：用密码登录远程服务器，`forwardOut` 到 `127.0.0.1:<远端端口>`（vLLM 默认 8001），
     本机监听 `127.0.0.1:0` 随机端口，模型请求走 `http://127.0.0.1:<端口>/v1`。断线后每 4 秒自动重连。
@@ -43,7 +46,8 @@
   侧栏唯一页签，展示实验室两台 GPU 服务器（192.168.182.124 / .125，各 2 路 qwen38-gguf
   llama.cpp，端口 8001/8002，共 4 张 RTX 4090）的实时负载：4 个饼状圆环图（大圆环 = GPU
   算力利用率，小字 = 显存 GB + 百分比）+ 4 个状态指示灯（空闲 = 绿 / 占用 = 黄 / 故障 = 红），
-  以及每模型负载历史趋势图（显存 % 蓝线 + GPU 利用率 % 橙线 + 底部状态条，窗口 10m/30m/1h/2h，
+  以及两张合并负载历史折线图（GPU 利用率 %、显存 %，每张图各画 4 路 GPU 的四条曲线，
+  4 种颜色区分、图例标注「主机 · GPU序号」，窗口 10m/30m/1h/2h，
   5 秒采样、最多保留 2 小时）。宿主每 5 秒对每台服务器开一条 SSH 连接（ssh2 密码登录）执行
   单条复合命令，一次采集 nvidia-smi GPU 表、compute-apps、llama-server 进程（--port 参数）
   与各端点 /slots，端口 → PID → GPU UUID → 显卡自动映射。服务器清单按用户决定硬编码在宿主侧
@@ -142,8 +146,20 @@ index.js   host 半：HTTP 路由 + 服务器存储 + ssh2 隧道 + 每服务器
   与 `dsh-plugin-qwen38` 的 Anthropic 适配层同构；`stream()` 把 SSE 的
   `message_start/content_block_start/content_block_delta/message_delta` 映射成 DSH 的
   `block-start/text-delta/reasoning-delta/tool-call-delta/block-end/usage/finish`。
-- 隧道：`ssh2.Client` 每个 TCP 连接 `forwardOut`，`net.Server` 限 127.0.0.1；client 断开/出错时
-  关闭本地监听并 4 秒后重连；请求期连接错误（502/503/504/无 status）会重建隧道重试一次。
+- 可选配置（插件设置项）：`dataDir`（默认 `~/.dsh-remote-model`）、`historyPersistMs`、
+  `probeIntervalMs`，以及 0.4.2 新增的 `queueTimeoutMs`（断线排队上限，8000）、
+  `reconnectMaxMs`（重连退避上限，8000）、`retryWaitMs`（请求重试前等待链路恢复，15000）。
+- 隧道（0.4.2 起）：每台 ssh 服务器一个**常驻**本地转发端（`127.0.0.1:<port>`，进程内固定；
+  服务器设置里填 `localPort` 可跨重启固定），只有删除服务器/改配置/dispose 时才关闭。
+  SSH 断开时本地端口**继续监听**，新连接先排队（`queueTimeoutMs`，默认 8000ms），
+  SSH 恢复后 `forwardOut` 并原样转发；重连用带抖动退避（400ms 起 ×2，封顶
+  `reconnectMaxMs`，默认 8000ms）。因此 VPN/链路抖动几秒不会再让 DSH 收到
+  `ECONNREFUSED`，`baseURL`/`localPort` 全程不变。请求期错误（502/503/504/无 status/
+  连接被重置）会等待 `waitForReady`（`retryWaitMs`，默认 15000ms）后重试，最多 3 次。
+- 隧道排障：日志里的 `dropped` / `Keepalive timeout` 说明 SSH 链路断了但在自动恢复，
+  属于本机链路抖动（常见于 EasyConnect VPN 重连）；只有超过 `queueTimeoutMs` 仍在
+  断线，请求才会失败。`/state` 的 tunnel 视图里 `drops`/`lastDropAt`/`reconnecting`
+  可看抖动次数与最近一次断开时间。
 
 ## HTTP 接口（供设置页使用）
 
@@ -177,6 +193,11 @@ node test/naming.mjs   # 模型名一致性：空/重复 id 校验、model-1 自
 ## 排障
 
 - 设置页报 `cannot get required service "llm" in inactive context`：插件是旧构建，重启 DSH。
+- 左上角红色 `127.0.0.1:<端口> · connect-refused ECONNREFUSED`：0.4.1 及更早是隧道重连的数秒空窗
+  （VPN/链路抖动 → ssh2 keepalive 判定断线 → 关监听 → 4s 后才重连）。0.4.2 起本地端口常驻、
+  断线请求排队，只有链路断开超过 `queueTimeoutMs`（默认 8s）才会真的失败；若更新后仍有红字，
+  先 `curl http://127.0.0.1:<DSH端口>/dsh-remote-model/api/diag` 确认 `build` 是 `0.4.2+0`，
+  再重启 DSH。
 - 隧道 `error`：先看设置页日志里的 ssh2 错误（认证失败/端口不通/远端端口没监听），再确认
   远端 vLLM 监听的是 `127.0.0.1:<端口>`（隧道只能到回环地址）。
 - 模型列表为空：`/v1/models` 需要 API Key 时把 Key 填上；vLLM 的 key 默认可以是任意非空值。

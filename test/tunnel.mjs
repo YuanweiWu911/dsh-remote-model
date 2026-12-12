@@ -51,7 +51,10 @@ const { privateKey } = crypto.generateKeyPairSync('rsa', {
 })
 
 let authAttempts = 0
+const sshConnections = new Set()
 const sshServer = new Server({ hostKeys: [privateKey] }, client => {
+  sshConnections.add(client)
+  client.on('close', () => sshConnections.delete(client))
   client.on('authentication', (auth) => {
     authAttempts += 1
     if (auth.method === 'password' && auth.username === 'tester' && auth.password === 'pw') auth.accept()
@@ -147,6 +150,38 @@ for await (const event of adapter.stream({
 })) events.push(event)
 assert.equal(events.filter(event => event.type === 'text-delta').map(event => event.text).join(''), 'via tunnel')
 assert.deepEqual(events.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+
+/* ------------------------------------------- link flap must not break calls */
+
+const beforeFlap = (await api('/state')).body.tunnels.sshtest
+assert.equal(beforeFlap.status, 'ready')
+assert.ok(beforeFlap.localPort > 0, 'the tunnel must expose its stable local port')
+
+// Kill the SSH transport under the plugin: the loopback port must keep
+// accepting, the request must queue, and the reconnect must carry it through.
+for (const connection of sshConnections) connection.end()
+await new Promise(resolve => setTimeout(resolve, 150))
+
+const queued = net.connect(beforeFlap.localPort, '127.0.0.1')
+await new Promise((resolve, reject) => {
+  queued.once('connect', resolve)
+  queued.once('error', reject)
+})
+queued.destroy()
+
+const flapEvents = []
+for await (const event of adapter.stream({
+  model: 'tunnel-model',
+  maxTokens: 64,
+  messages: [{ role: 'user', content: [{ type: 'text', text: 'after the flap' }] }],
+})) flapEvents.push(event)
+assert.equal(flapEvents.filter(event => event.type === 'text-delta').map(event => event.text).join(''), 'via tunnel')
+
+const afterFlap = (await api('/state')).body.tunnels.sshtest
+assert.equal(afterFlap.status, 'ready')
+assert.equal(afterFlap.baseURL, beforeFlap.baseURL, 'the base URL must stay stable across a flap')
+assert.equal(afterFlap.localPort, beforeFlap.localPort, 'the local port must stay stable across a flap')
+assert.ok(afterFlap.drops >= 1, 'the flap must be counted as a drop')
 
 // Closing the tunnel stops the forward and reports idle.
 const closed = await api('/tunnel', { id: 'sshtest', action: 'close' })

@@ -52,9 +52,34 @@ const adapterReplacements = []
 const adapterDisposals = []
 const emittedEvents = []
 let hostHandler = null
+// The real DSH attachment store hands adapters the bytes for an ImageBlock's
+// attachment reference; this stub mirrors readImageRequest's contract.
+const imageReads = []
+const imageBytes = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+)
 const ctx = {
   emit(event, ...args) {
     emittedEvents.push({ event, args })
+  },
+  attachments: {
+    async readImageRequest(ref, target, signal) {
+      imageReads.push({ ref, target, aborted: signal?.aborted === true })
+      if (ref.attachmentId === 'unreadable') throw new Error('ATTACHMENT_NOT_FOUND: bytes are gone')
+      return {
+        variantId: 'v1',
+        attachment: ref,
+        data: imageBytes,
+        mediaType: ref.mediaType ?? 'image/png',
+        bytes: imageBytes.length,
+        width: ref.width,
+        height: ref.height,
+        depth: 'uchar',
+        space: 'srgb',
+        hasAlpha: false,
+      }
+    },
   },
   llm: {
     registerAdapter(ids, adapter) {
@@ -272,7 +297,12 @@ assert.equal(JSON.stringify(historyOnDisk).includes('secret-key'), false, 'histo
 
 const adapter = adapters.get('remote-fake')
 const models = await adapter.listModels('remote-fake')
-assert.deepEqual(models, [{ provider: 'remote-fake', id: 'fake-model', name: 'fake-model-127.0.0.1-' + modelPort }])
+assert.deepEqual(models, [{
+  provider: 'remote-fake',
+  id: 'fake-model',
+  name: 'fake-model-127.0.0.1-' + modelPort,
+  inputModalities: ['text', 'image'],
+}])
 const resolved = await adapter.resolveModel('remote-fake', 'fake-model')
 assert.equal(resolved.context.contextWindow, 65536)
 assert.equal(resolved.defaultMaxTokens, 4096)
@@ -317,30 +347,61 @@ const autoUpstream = requests.find(request => request.url === '/v1/messages')
 assert.ok(autoUpstream !== undefined, 'second upstream request captured')
 assert.equal(JSON.parse(autoUpstream.body).max_tokens, 4096, 'per-model max output is used without an explicit maxTokens')
 
-/* --------------------------------------------- image blocks pass through */
-// A user image block is forwarded as an Anthropic base64 image block — not the
-// "[image omitted: text-only model]" placeholder the old code emitted.
-const imageBlock = {
+/* ------------------------------------------- image blocks are resolved */
+// DSH sends `{type:'image', attachment}`; the plugin must read the bytes from
+// the attachment store and put the base64 Anthropic shape on the wire.
+assert.deepEqual(resolved.inputModalities, ['text', 'image'], 'route advertises image input')
+const attachment = {
+  attachmentId: 'att-1',
+  mediaType: 'image/png',
+  bytes: imageBytes.length,
+  width: 1,
+  height: 1,
+}
+const expectedImage = {
   type: 'image',
-  source: {
-    type: 'base64',
-    media_type: 'image/png',
-    data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
-  },
+  source: { type: 'base64', media_type: 'image/png', data: imageBytes.toString('base64') },
 }
 requests.length = 0
+imageReads.length = 0
 for await (const event of adapter.stream({
   model: 'fake-model',
-  messages: [{ role: 'user', content: [{ type: 'text', text: 'what is this?' }, imageBlock] }],
+  messages: [{
+    role: 'user',
+    content: [{ type: 'text', text: 'what is this?' }, { type: 'image', attachment }],
+  }],
 })) { /* drain */ }
 const imageUpstream = requests.find(request => request.url === '/v1/messages')
 assert.ok(imageUpstream !== undefined, 'image upstream request captured')
 const imageSent = JSON.parse(imageUpstream.body)
 assert.equal(imageSent.messages[0].content.length, 2, 'text + image blocks sent')
-assert.deepEqual(imageSent.messages[0].content[1], imageBlock, 'image block passed through verbatim')
-assert.equal(JSON.stringify(imageSent).includes('[image omitted'), false, 'image placeholder is gone')
+assert.deepEqual(imageSent.messages[0].content[1], expectedImage, 'attachment resolved to base64 image')
+assert.equal(JSON.stringify(imageSent).includes('image not sent'), false, 'no placeholder for a readable image')
+assert.deepEqual(imageReads.map(read => read.target), [{ width: 1, height: 1, maxBytes: imageBytes.length }],
+  'target keeps the source dimensions')
 
-// An image block with no base64 source falls back to a text placeholder.
+// An image dropped by context compaction keeps a visible note instead of a
+// corrupted request.
+requests.length = 0
+for await (const event of adapter.stream({
+  model: 'fake-model',
+  messages: [{ role: 'user', content: [{ type: 'image', offloaded: true, attachment }] }],
+})) { /* drain */ }
+const offloadedSent = JSON.parse(requests.find(request => request.url === '/v1/messages').body)
+assert.equal(offloadedSent.messages[0].content[0].type, 'text')
+assert.match(offloadedSent.messages[0].content[0].text, /dropped by context compaction/)
+
+// An attachment the store cannot read degrades to a text note, not a crash.
+requests.length = 0
+for await (const event of adapter.stream({
+  model: 'fake-model',
+  messages: [{ role: 'user', content: [{ type: 'image', attachment: { ...attachment, attachmentId: 'unreadable' } }] }],
+})) { /* drain */ }
+const unreadableSent = JSON.parse(requests.find(request => request.url === '/v1/messages').body)
+assert.equal(unreadableSent.messages[0].content[0].type, 'text')
+assert.match(unreadableSent.messages[0].content[0].text, /attachment unreadable: ATTACHMENT_NOT_FOUND/)
+
+// An image block with no attachment reference falls back to a text placeholder.
 requests.length = 0
 for await (const event of adapter.stream({
   model: 'fake-model',
@@ -349,8 +410,8 @@ for await (const event of adapter.stream({
 const noSourceUpstream = requests.find(request => request.url === '/v1/messages')
 assert.ok(noSourceUpstream !== undefined, 'no-source image upstream request captured')
 const noSourceSent = JSON.parse(noSourceUpstream.body)
-assert.equal(noSourceSent.messages[0].content[0].type, 'text', 'missing source falls back to text')
-assert.match(noSourceSent.messages[0].content[0].text, /no base64 source/)
+assert.equal(noSourceSent.messages[0].content[0].type, 'text', 'missing attachment falls back to text')
+assert.match(noSourceSent.messages[0].content[0].text, /no attachment reference/)
 
 /* -------------------------------------- thinking level → budget_tokens */
 // budget_tokens is derived from the level picker, clamped to [1024, max_tokens-1].

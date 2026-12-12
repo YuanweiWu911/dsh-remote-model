@@ -199,8 +199,8 @@ window.__ModuleLoader__.load({
         gpuNoGpu: '未映射到 GPU',
         gpuFooter: '每 5 秒通过 SSH 采集 nvidia-smi 与 llama.cpp /slots；灰灯 = 本次采样失败（SSH 握手超时等），不代表 GPU 故障。',
         gpuHistory: '负载历史',
-        gpuVramLine: '显存',
-        gpuUtilLine: 'GPU 利用率',
+        gpuUtilChart: 'GPU 利用率',
+        gpuVramChart: '显存占用',
         gpuHistoryEmpty: '历史数据积累中…（5 秒采样，最多保留 2 小时）',
       },
       en: {
@@ -369,8 +369,8 @@ window.__ModuleLoader__.load({
         gpuNoGpu: 'no GPU mapped',
         gpuFooter: 'Polls nvidia-smi and llama.cpp /slots over SSH every 5 s. Grey = this sample failed (e.g. SSH handshake timeout), not a GPU fault.',
         gpuHistory: 'Load history',
-        gpuVramLine: 'VRAM',
-        gpuUtilLine: 'GPU util',
+        gpuUtilChart: 'GPU util',
+        gpuVramChart: 'VRAM usage',
         gpuHistoryEmpty: 'accumulating history… (5 s samples, up to 2 h kept)',
       },
     }
@@ -1493,8 +1493,9 @@ window.__ModuleLoader__.load({
        the lab's two GPU servers (four RTX 4090s, one qwen38-gguf llama.cpp
        server each on 8001/8002): four donut charts (GPU compute utilization,
        VRAM in small text) and four indicator lights (idle = green, busy =
-       yellow, fault = red, stale (sampling gap) = grey), plus per-model trend
-       charts over up to 2 h. Data
+       yellow, fault = red, stale (sampling gap) = grey), plus two combined
+       trend charts over up to 2 h (GPU utilization and VRAM), each drawing
+       one line per GPU. Data
        comes from the host half: GET /gpu-state (5 s poll) and
        GET /gpu-history?window=<10m|30m|1h|2h> (30 s poll). */
     const GPU_POLL_MS = 5000
@@ -1514,6 +1515,10 @@ window.__ModuleLoader__.load({
       vram: '#3b82f6',
       util: '#f97316',
     }
+
+    // One colour per GPU line in the combined history charts: red, yellow,
+    // blue, green (in GPU order).
+    const GPU_SERIES_COLORS = ['#dc2626', '#eab308', '#2563eb', '#16a34a']
 
     const GPU_STATE_META = {
       idle: { key: 'gpuIdle', color: GPU_COLORS.idle },
@@ -1567,7 +1572,7 @@ window.__ModuleLoader__.load({
       historyWrap: { display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 },
       historyHead: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' },
       historyTitle: { fontSize: 13, fontWeight: 600, color: GPU_COLORS.text },
-      legend: { display: 'flex', alignItems: 'center', gap: 10, fontSize: 11, color: GPU_COLORS.secondary },
+      legend: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px 12px', fontSize: 11, color: GPU_COLORS.secondary },
       legendItem: { display: 'flex', alignItems: 'center', gap: 4 },
       legendSwatch: { display: 'inline-block', width: 14, height: 3, borderRadius: 2 },
       windowBtn: {
@@ -1675,33 +1680,32 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * SVG trend chart for one model over a time window.
-     * Two lines: VRAM % (blue) and GPU util % (orange); a thin strip along the
-     * bottom shows the state (idle/busy/fault/stale) of each moment. Lines
-     * break where a value is missing (stale/fault periods).
+     * Multi-series SVG line chart over a time window. One line per GPU,
+     * distinguished by colour; lines break where a value is missing
+     * (sampling gaps / stale spans) instead of interpolating across them.
      */
-    function GpuTrendChart(props) {
+    function GpuMultiTrendChart(props) {
       const W = 340
-      const H = 120
+      const H = 150
       const PAD_L = 30
       const PAD_R = 8
       const PAD_T = 10
       const PAD_B = 22
       const plotW = W - PAD_L - PAD_R
       const plotH = H - PAD_T - PAD_B
-      const stripH = 5
-      const data = props.points || []
+      const series = props.series || []
+      const field = props.field === 'v' ? 'v' : 'u'
       const now = props.now
       const windowMs = props.windowMs
       const t0 = now - windowMs
       const x = (t) => PAD_L + Math.min(1, Math.max(0, (t - t0) / windowMs)) * plotW
-      const y = (pct) => PAD_T + (1 - Math.min(100, Math.max(0, pct)) / 100) * (plotH - stripH - 6)
+      const y = (pct) => PAD_T + (1 - Math.min(100, Math.max(0, pct)) / 100) * plotH
 
-      const linePath = (key) => {
+      const linePath = (points) => {
         let d = ''
         let pen = false
-        for (const p of data) {
-          const val = p[key]
+        for (const p of points) {
+          const val = p[field]
           if (val === null || val === undefined) { pen = false; continue }
           d += (pen ? 'L' : 'M') + x(p.t).toFixed(1) + ' ' + y(val).toFixed(1)
           pen = true
@@ -1709,40 +1713,36 @@ window.__ModuleLoader__.load({
         return d
       }
 
-      // Consecutive runs of the same state → bottom strip segments.
-      const runs = []
-      for (const p of data) {
-        const last = runs[runs.length - 1]
-        if (last && last.s === p.s) last.t1 = p.t
-        else runs.push({ s: p.s, t0: p.t, t1: p.t })
-      }
-
       const fmtHM = (ts) => {
         try { return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) } catch { return '' }
       }
 
-      return h('svg', { viewBox: '0 0 ' + W + ' ' + H, style: { width: '100%', height: 'auto', display: 'block' } },
+      return h('svg', {
+        viewBox: '0 0 ' + W + ' ' + H,
+        style: { width: '100%', height: 'auto', display: 'block' },
+        role: 'img',
+        'aria-label': props.label || '',
+      },
         [0, 50, 100].map((g) => h('g', { key: 'g' + g },
           h('line', { x1: PAD_L, y1: y(g), x2: W - PAD_R, y2: y(g), stroke: GPU_COLORS.border, strokeWidth: 1 }),
           h('text', { x: PAD_L - 4, y: y(g), textAnchor: 'end', dominantBaseline: 'central', fontSize: 9, fill: GPU_COLORS.secondary }, g + '%'))),
         h('text', { x: PAD_L, y: H - 6, fontSize: 9, fill: GPU_COLORS.secondary }, fmtHM(t0)),
         h('text', { x: W / 2, y: H - 6, textAnchor: 'middle', fontSize: 9, fill: GPU_COLORS.secondary }, fmtHM(t0 + windowMs / 2)),
         h('text', { x: W - PAD_R, y: H - 6, textAnchor: 'end', fontSize: 9, fill: GPU_COLORS.secondary }, fmtHM(now)),
-        h('path', { d: linePath('v'), fill: 'none', stroke: GPU_COLORS.vram, strokeWidth: 1.5 }),
-        h('path', { d: linePath('u'), fill: 'none', stroke: GPU_COLORS.util, strokeWidth: 1.5 }),
-        runs.map((r, i) => h('rect', {
-          key: 'r' + i,
-          x: x(r.t0),
-          y: H - PAD_B + 4,
-          width: Math.max(1, x(r.t1) - x(r.t0)),
-          height: stripH,
-          fill: (GPU_STATE_META[r.s] ?? GPU_STATE_META.fault).color,
-          opacity: 0.85,
+        series.map((s) => h('path', {
+          key: s.key,
+          d: linePath(s.points),
+          fill: 'none',
+          stroke: s.color,
+          strokeWidth: 1.6,
+          strokeLinejoin: 'round',
+          strokeLinecap: 'round',
         })))
     }
 
     /**
-     * The history section: one trend chart per model, fed by
+     * The history section: two combined charts (GPU util %, VRAM %), each
+     * drawing one line per GPU, fed by
      * GET /gpu-history?window=<10m|30m|1h|2h> polled every 30 s (the
      * /gpu-state poll stays lean at 5 s).
      */
@@ -1760,7 +1760,7 @@ window.__ModuleLoader__.load({
               if (!alive) return
               if (payload && payload.ok && Array.isArray(payload.series)) {
                 // Normalize {host, port, points}[] into the "host:port" map the
-                // chart loop expects.
+                // charts expect.
                 const map = {}
                 for (const s of payload.series) map[s.host + ':' + s.port] = s.points
                 setData(map)
@@ -1776,15 +1776,26 @@ window.__ModuleLoader__.load({
 
       const models = props.models || []
       const windowMs = GPU_HISTORY_WINDOWS[windowKey]
+      // Assign colours by sorted host:port so a GPU keeps its colour even if
+      // the snapshot order changes between polls.
+      const ordered = models
+        .map((m) => ({ ...m, key: m.serverHost + ':' + m.port }))
+        .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+      const series = ordered.map((m, i) => ({
+        key: m.key,
+        label: m.label + (m.gpuIndex !== null && m.gpuIndex !== undefined ? ' · GPU' + m.gpuIndex : ' : ' + m.port),
+        color: GPU_SERIES_COLORS[i % GPU_SERIES_COLORS.length],
+        points: (data && data[m.key]) || [],
+      }))
+      const usable = series.filter((s) => s.points.length >= 2)
+
+      const chartCard = (title, field) => h('div', { style: gpuStyles.chartCard },
+        h('div', { style: gpuStyles.chartTitle }, title),
+        h(GpuMultiTrendChart, { series: usable, field, now, windowMs, label: title }))
 
       return h('div', { style: gpuStyles.historyWrap },
         h('div', { style: gpuStyles.historyHead },
           h('span', { style: gpuStyles.historyTitle }, t('gpuHistory')),
-          h('span', { style: gpuStyles.legend },
-            h('span', { style: gpuStyles.legendItem },
-              h('span', { style: { ...gpuStyles.legendSwatch, background: GPU_COLORS.vram } }), t('gpuVramLine')),
-            h('span', { style: gpuStyles.legendItem },
-              h('span', { style: { ...gpuStyles.legendSwatch, background: GPU_COLORS.util } }), t('gpuUtilLine'))),
           h('span', { style: { marginLeft: 'auto', display: 'flex', gap: 4 } },
             Object.keys(GPU_HISTORY_WINDOWS).map((k) => h('button', {
               key: k,
@@ -1792,22 +1803,26 @@ window.__ModuleLoader__.load({
               onClick: () => setWindowKey(k),
               style: { ...gpuStyles.windowBtn, ...(windowKey === k ? gpuStyles.windowBtnActive : {}) },
             }, k)))),
-        models.map((m) => {
-          const points = (data && data[m.serverHost + ':' + m.port]) || []
-          return h('div', { key: m.serverHost + ':' + m.port, style: gpuStyles.chartCard },
-            h('div', { style: gpuStyles.chartTitle },
-              m.label + (m.gpuIndex !== null && m.gpuIndex !== undefined ? ' · GPU' + m.gpuIndex : '') + ' : ' + m.port),
-            points.length >= 2
-              ? h(GpuTrendChart, { points, now, windowMs })
-              : h('div', { style: { ...gpuStyles.note, padding: '8px 0' } }, t('gpuHistoryEmpty')))
-        }))
+        h('div', { style: gpuStyles.legend },
+          series.map((s) => h('span', { key: s.key, style: gpuStyles.legendItem },
+            h('span', { style: { ...gpuStyles.legendSwatch, background: s.color } }), s.label))),
+        usable.length > 0
+          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+              chartCard(t('gpuUtilChart'), 'u'),
+              chartCard(t('gpuVramChart'), 'v'))
+          : h('div', { style: { ...gpuStyles.note, padding: '8px 0' } }, t('gpuHistoryEmpty')))
     }
 
     function GpuDashboard(props) {
       const [snap, setSnap] = React.useState(null)
       const [error, setError] = React.useState(null)
+      const visible = props ? props.visible !== false : true
 
       React.useEffect(() => {
+        // The right sidebar keeps every registered tab mounted and flips
+        // `visible`; polling while hidden would SSH into the GPU hosts every
+        // 5s for a tab nobody is looking at.
+        if (!visible) return undefined
         let alive = true
         const poll = () => {
           fetch(API + '/gpu-state', { headers: { 'content-type': 'application/json' } })
@@ -1822,7 +1837,7 @@ window.__ModuleLoader__.load({
         poll()
         const timer = setInterval(poll, GPU_POLL_MS)
         return () => { alive = false; clearInterval(timer) }
-      }, [])
+      }, [visible])
 
       const servers = snap && Array.isArray(snap.servers) ? snap.servers : []
       const cards = []
@@ -1871,46 +1886,102 @@ window.__ModuleLoader__.load({
      */
     function registerSidebar(ctx) {
       const effect = typeof ctx.effect === 'function' ? ctx.effect.bind(ctx) : (fn) => fn()
-      let attempt = 0
-      const tryRegister = () => {
-        let service = null
-        try {
-          service = typeof ctx.get === 'function' ? ctx.get('betterSidebar') : null
-        } catch {
-          service = null
-        }
-        if (service && typeof service.registerTab === 'function') {
-          try {
-            // The only sidebar tab: the remote monitoring dashboard (GPU
-            // load, ported from dsh-gpu-dashboard). The former "remote
-            // model" status tab was removed in 0.3.0; server management
-            // stays in the Settings section.
-            effect(() => service.registerTab({
-              id: 'dsh-remote-model:gpu',
-              title: () => t('gpuNav'),
-              icon: (size) => h(GpuIcon, { size }),
-              order: 45,
-              component: (props) => h(GpuDashboard, { visible: props ? props.visible !== false : true }),
-            }))
-            reportClient('registered:sidebar.gpu-tab', null)
-          } catch (error) {
-            console.error('[dsh-remote-model] sidebar GPU tab registration failed', error)
-            reportClient('error:sidebar.gpu-tab', {
-              message: error?.message ?? String(error),
-              stack: String(error?.stack ?? '').slice(0, 600),
-            })
-          }
+      const timers = []
+      const stopTimers = () => {
+        while (timers.length > 0) clearTimeout(timers.pop())
+      }
+      let done = false
+      const useService = (service, via) => {
+        if (done) return
+        if (!service || typeof service.registerTab !== 'function') {
+          reportClient('error:sidebar.gpu-tab', { via, message: 'betterSidebar service is not usable', hasService: !!service })
           return
         }
-        attempt += 1
-        reportClient('sidebar.wait', { attempt })
-        if (attempt < 20) setTimeout(tryRegister, 1000)
+        done = true
+        stopTimers()
+        try {
+          // The only sidebar tab: the remote monitoring dashboard (GPU load,
+          // ported from dsh-gpu-dashboard). The former "remote model" status
+          // tab was removed in 0.3.0; server management stays in Settings.
+          effect(() => service.registerTab({
+            id: 'dsh-remote-model:gpu',
+            title: () => t('gpuNav'),
+            icon: (size) => h(GpuIcon, { size }),
+            order: 45,
+            component: (props) => h(GpuDashboard, { visible: props ? props.visible !== false : true }),
+          }))
+          reportClient('registered:sidebar.gpu-tab', { via })
+        } catch (error) {
+          console.error('[dsh-remote-model] sidebar GPU tab registration failed', error)
+          reportClient('error:sidebar.gpu-tab', {
+            via,
+            message: error?.message ?? String(error),
+            stack: String(error?.stack ?? '').slice(0, 600),
+          })
+        }
       }
+      // `betterSidebar` is provided by the separate dsh-better-sidebar client
+      // plugin. It must be INJECTED: Cordis throws on a direct read of a
+      // service the fiber did not inject (the same reason `slots` is obtained
+      // through ctx.inject below). The old `ctx.get('betterSidebar')` poll
+      // could therefore never see it — the GPU tab silently stopped appearing
+      // after 0.3.0 while dsh-better-sidebar itself stayed active. inject() is
+      // optional: when that plugin is absent the callback simply never fires,
+      // and Settings keeps working.
+      if (typeof ctx.inject === 'function') {
+        try {
+          ctx.inject(['betterSidebar'], (scoped) => {
+            let service = null
+            try {
+              service = scoped && scoped.betterSidebar ? scoped.betterSidebar : null
+            } catch {
+              service = null
+            }
+            if (!service && scoped && typeof scoped.get === 'function') {
+              try {
+                service = scoped.get('betterSidebar')
+              } catch {
+                service = null
+              }
+            }
+            useService(service, 'inject')
+          })
+          // One late probe makes a genuinely-absent service visible in the
+          // host log instead of staying silent forever.
+          if (!done) {
+            timers.push(setTimeout(() => {
+              if (!done) reportClient('sidebar.wait', { via: 'inject', note: 'betterSidebar not provided within 5s' })
+            }, 5000))
+          }
+        } catch (error) {
+          reportClient('error:sidebar.inject', { message: error?.message ?? String(error) })
+        }
+      } else {
+        // Runtime without ctx.inject: best-effort direct lookup + short poll.
+        let attempt = 0
+        const poll = () => {
+          let service = null
+          try {
+            const root = ctx && typeof ctx === 'object' ? (ctx.root ?? ctx) : null
+            service = root && typeof root.get === 'function' ? root.get('betterSidebar') : null
+          } catch {
+            service = null
+          }
+          if (service && typeof service.registerTab === 'function') {
+            useService(service, 'get')
+            return
+          }
+          attempt += 1
+          if (attempt <= 5 || attempt % 30 === 0) reportClient('sidebar.wait', { attempt })
+          if (attempt < 30 && !done) timers.push(setTimeout(poll, 1000))
+        }
+        poll()
+      }
+      // Stop retrying / probing when the plugin fiber is disposed.
       try {
-        tryRegister()
-      } catch (error) {
-        console.error('[dsh-remote-model] sidebar registration failed', error)
-        reportClient('error:sidebar', { message: error?.message ?? String(error) })
+        effect(() => stopTimers)
+      } catch {
+        /* effect unavailable: the timers are harmless */
       }
     }
 
