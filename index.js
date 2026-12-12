@@ -356,7 +356,7 @@ function endpointHostPort(server) {
 
 /**
  * Uniform, user-independent display name: 模型ID-服务器IP-远端模型端口,
- * e.g. `qwen38-gguf-192.168.182.125-8001`. Keeping it derived means the name
+ * e.g. `qwen38-gguf-192.168.1.125-8001`. Keeping it derived means the name
  * always matches the endpoint (host/port changes never leave stale labels) and
  * users can no longer diverge from it by hand.
  */
@@ -1793,7 +1793,7 @@ let gpuExecOverride = null
 
 // Fallback SSH credentials used only when a monitored server entry carries no
 // sshUser / sshPort of its own (defensive; normalised servers always do).
-const GPU_SSH_USER = 'ywwu'
+const GPU_SSH_USER = 'user'
 const GPU_SSH_PORT = 22
 
 /**

@@ -30,7 +30,7 @@ function assert(condition, message) {
 const requests = []
 const statePayload = {
   ok: true,
-  dataDir: 'C:\\Users\\LX\\.dsh-remote-model',
+  dataDir: 'C:\\Users\\user\\.dsh-remote-model',
   servers: [{
     id: 'demo',
     label: '演示服务器',
@@ -50,9 +50,9 @@ const statePayload = {
     label: '实验室 4090',
     enabled: true,
     connection: 'ssh',
-    sshHost: '192.168.182.124',
+    sshHost: '192.168.1.124',
     sshPort: 22,
-    sshUser: 'ywwu',
+    sshUser: 'user',
     hasPassword: true,
     remotePort: 8001,
     baseUrl: 'http://127.0.0.1:18112/v1',
@@ -80,13 +80,13 @@ const statePayload = {
     okCount: 3,
     lastOkAt: Date.now() - 60000,
   }, {
-    key: 'ssh|192.168.182.99|22|ywwu|8001',
+    key: 'ssh|192.168.1.99|22|user|8001',
     label: '旧服务器',
     serverId: 'old-box',
     connection: 'ssh',
-    sshHost: '192.168.182.99',
+    sshHost: '192.168.1.99',
     sshPort: 22,
-    sshUser: 'ywwu',
+    sshUser: 'user',
     remotePort: 8001,
     models: [],
     okCount: 1,
@@ -105,15 +105,15 @@ const statePayload = {
 const gpuSnapshot = {
   ts: Date.now(),
   servers: [
-    { host: '192.168.182.124', label: 'qwen38-gguf-192.168.182.124-8001', models: [
-      { port: 8001, model: 'qwen38-gguf', label: 'qwen38-gguf-192.168.182.124-8001', state: 'busy', detail: '2 req', gpu: { index: 0, name: 'RTX 4090', usedMiB: 20480, totalMiB: 24564, utilPct: 88 } },
-      { port: 8002, model: 'qwen38-gguf', label: 'qwen38-gguf-192.168.182.124-8002', state: 'idle', detail: '', gpu: { index: 1, name: 'RTX 4090', usedMiB: 1024, totalMiB: 24564, utilPct: 3 } },
-      { port: 8004, model: 'qwen4-gguf', label: 'qwen4-gguf-192.168.182.124-8004', state: 'busy', detail: 'processing', gpu: { index: 0, name: 'RTX 4090', usedMiB: 12288, totalMiB: 24564, utilPct: 32 } },
-      { port: 8004, model: 'qwen4-gguf', label: 'qwen4-gguf-192.168.182.124-8004', state: 'busy', detail: 'processing', gpu: { index: 1, name: 'RTX 4090', usedMiB: 12288, totalMiB: 24564, utilPct: 35 } },
+    { host: '192.168.1.124', label: 'qwen38-gguf-192.168.1.124-8001', models: [
+      { port: 8001, model: 'qwen38-gguf', label: 'qwen38-gguf-192.168.1.124-8001', state: 'busy', detail: '2 req', gpu: { index: 0, name: 'RTX 4090', usedMiB: 20480, totalMiB: 24564, utilPct: 88 } },
+      { port: 8002, model: 'qwen38-gguf', label: 'qwen38-gguf-192.168.1.124-8002', state: 'idle', detail: '', gpu: { index: 1, name: 'RTX 4090', usedMiB: 1024, totalMiB: 24564, utilPct: 3 } },
+      { port: 8004, model: 'qwen4-gguf', label: 'qwen4-gguf-192.168.1.124-8004', state: 'busy', detail: 'processing', gpu: { index: 0, name: 'RTX 4090', usedMiB: 12288, totalMiB: 24564, utilPct: 32 } },
+      { port: 8004, model: 'qwen4-gguf', label: 'qwen4-gguf-192.168.1.124-8004', state: 'busy', detail: 'processing', gpu: { index: 1, name: 'RTX 4090', usedMiB: 12288, totalMiB: 24564, utilPct: 35 } },
     ] },
-    { host: '192.168.182.125', label: 'qwen38-gguf-192.168.182.125-8001', models: [
-      { port: 8001, model: 'qwen38-gguf', label: 'qwen38-gguf-192.168.182.125-8001', state: 'busy', detail: '', gpu: { index: 0, name: 'RTX 4090', usedMiB: 18432, totalMiB: 24564, utilPct: 71 } },
-      { port: 8002, model: 'qwen38-gguf', label: 'qwen38-gguf-192.168.182.125-8002', state: 'busy', detail: '', gpu: { index: 1, name: 'RTX 4090', usedMiB: 8192, totalMiB: 24564, utilPct: 45 } },
+    { host: '192.168.1.125', label: 'qwen38-gguf-192.168.1.125-8001', models: [
+      { port: 8001, model: 'qwen38-gguf', label: 'qwen38-gguf-192.168.1.125-8001', state: 'busy', detail: '', gpu: { index: 0, name: 'RTX 4090', usedMiB: 18432, totalMiB: 24564, utilPct: 71 } },
+      { port: 8002, model: 'qwen38-gguf', label: 'qwen38-gguf-192.168.1.125-8002', state: 'busy', detail: '', gpu: { index: 1, name: 'RTX 4090', usedMiB: 8192, totalMiB: 24564, utilPct: 45 } },
     ] },
   ],
 }
@@ -125,12 +125,12 @@ const gpuPoints = (base, gapSeries) => [0, 1, 2, 3, 4].map((i) => ({
   s: 'busy',
 }))
 const gpuHistorySeries = [
-  { host: '192.168.182.124', port: 8001, gpu: 0, label: 'qwen38-gguf-192.168.182.124-8001', points: gpuPoints(40) },
-  { host: '192.168.182.124', port: 8002, gpu: 1, label: 'qwen38-gguf-192.168.182.124-8002', points: gpuPoints(20) },
-  { host: '192.168.182.124', port: 8004, gpu: 0, label: 'qwen4-gguf-192.168.182.124-8004', points: gpuPoints(30) },
-  { host: '192.168.182.124', port: 8004, gpu: 1, label: 'qwen4-gguf-192.168.182.124-8004', points: gpuPoints(25) },
-  { host: '192.168.182.125', port: 8001, gpu: 0, label: 'qwen38-gguf-192.168.182.125-8001', points: gpuPoints(50) },
-  { host: '192.168.182.125', port: 8002, gpu: 1, label: 'qwen38-gguf-192.168.182.125-8002', points: gpuPoints(30, true) },
+  { host: '192.168.1.124', port: 8001, gpu: 0, label: 'qwen38-gguf-192.168.1.124-8001', points: gpuPoints(40) },
+  { host: '192.168.1.124', port: 8002, gpu: 1, label: 'qwen38-gguf-192.168.1.124-8002', points: gpuPoints(20) },
+  { host: '192.168.1.124', port: 8004, gpu: 0, label: 'qwen4-gguf-192.168.1.124-8004', points: gpuPoints(30) },
+  { host: '192.168.1.124', port: 8004, gpu: 1, label: 'qwen4-gguf-192.168.1.124-8004', points: gpuPoints(25) },
+  { host: '192.168.1.125', port: 8001, gpu: 0, label: 'qwen38-gguf-192.168.1.125-8001', points: gpuPoints(50) },
+  { host: '192.168.1.125', port: 8002, gpu: 1, label: 'qwen38-gguf-192.168.1.125-8002', points: gpuPoints(30, true) },
 ]
 globalThis.fetch = async (url, init = {}) => {
   const target = String(url)
@@ -489,7 +489,7 @@ await check('two-layer status shows connectivity and model callability', () => {
 
 await check('server identity user@host and endpoint host are shown', () => {
   const text = pageText()
-  assert(text.includes('ywwu@192.168.182.124'), 'ssh identity missing: ' + text.slice(0, 300))
+  assert(text.includes('user@192.168.1.124'), 'ssh identity missing: ' + text.slice(0, 300))
   assert(text.includes('127.0.0.1:18111'), 'direct endpoint host missing: ' + text.slice(0, 300))
 })
 
@@ -497,7 +497,7 @@ await check('existing tab lists saved servers with connect buttons', async () =>
   await openPage('已有模型')
   const text = pageText()
   assert(text.includes('已保存的服务器'), 'saved title missing: ' + text.slice(0, 300))
-  assert(text.includes('fake-model-127.0.0.1-18111') && text.includes('qwen38-192.168.182.124-8001'), 'saved rows missing: ' + text.slice(0, 400))
+  assert(text.includes('fake-model-127.0.0.1-18111') && text.includes('qwen38-192.168.1.124-8001'), 'saved rows missing: ' + text.slice(0, 400))
   const connectButtons = collectExactClickables(tree, '连接')
   assert(connectButtons.length === 2, 'expected 2 connect buttons, got ' + connectButtons.length)
   assert(text.includes('历史连接'), 'history title missing')
@@ -524,7 +524,7 @@ await check('saved servers expose no rename controls (display names are derived)
   assert(collectInputsByValue(tree, '实验室 4090').length === 0, 'server label inputs must be gone')
   const text = pageText()
   assert(text.includes('fake-model-127.0.0.1-18111'), 'derived name missing from saved rows: ' + text.slice(0, 400))
-  assert(text.includes('qwen38-192.168.182.124-8001'), 'second derived name missing: ' + text.slice(0, 400))
+  assert(text.includes('qwen38-192.168.1.124-8001'), 'second derived name missing: ' + text.slice(0, 400))
 })
 
 await check('ssh connect opens the tunnel then probes the server', async () => {
@@ -623,10 +623,10 @@ await check('history draws one util chart and one VRAM chart, one line per GPU',
   assert(text.includes('负载历史'), 'history section title missing')
   // Per-route labels: the 124 host runs qwen38 (8001/8002) AND qwen4 (8004), so
   // each card/legend item must carry its own route's label, never the host one.
-  assert(text.includes('qwen38-gguf-192.168.182.124-8001'), 'qwen38 124:8001 card/label missing: ' + text.slice(0, 600))
-  assert(text.includes('qwen4-gguf-192.168.182.124-8004 · GPU0'), 'qwen4 GPU0 card missing')
-  assert(text.includes('qwen4-gguf-192.168.182.124-8004 · GPU1'), 'qwen4 GPU1 card missing')
-  assert(!text.includes('qwen4-gguf-192.168.182.124-8004 · GPU0 · '), 'duplicate GPU suffix')
+  assert(text.includes('qwen38-gguf-192.168.1.124-8001'), 'qwen38 124:8001 card/label missing: ' + text.slice(0, 600))
+  assert(text.includes('qwen4-gguf-192.168.1.124-8004 · GPU0'), 'qwen4 GPU0 card missing')
+  assert(text.includes('qwen4-gguf-192.168.1.124-8004 · GPU1'), 'qwen4 GPU1 card missing')
+  assert(!text.includes('qwen4-gguf-192.168.1.124-8004 · GPU0 · '), 'duplicate GPU suffix')
   // Header count/model names are derived from the snapshot, not hardcoded.
   assert(text.includes('5 路模型'), 'route count not derived: ' + text.slice(0, 300))
   assert(text.includes('qwen38-gguf / qwen4-gguf'), 'model names not derived: ' + text.slice(0, 300))
@@ -682,7 +682,7 @@ await check('offline health renders the offline banner and missing-model marker'
   assert(text.includes('fetch failed: ECONNREFUSED'), 'offline error detail missing: ' + text.slice(0, 400))
   assert((text.match(/模型不可调用/g) || []).length === 2, 'expected 2 not-callable chips: ' + text.slice(0, 400))
   assert(text.includes('隧道已通'), 'ssh tunnel should still show up while vLLM is down: ' + text.slice(0, 400))
-  assert(text.includes('ywwu@192.168.182.124'), 'identity must persist when offline: ' + text.slice(0, 300))
+  assert(text.includes('user@192.168.1.124'), 'identity must persist when offline: ' + text.slice(0, 300))
   assert(text.includes('未检测到'), 'missing-model marker absent: ' + text.slice(0, 300))
   assert(text.includes('0/2 台在线 · 0 个模型可调用'), 'offline summary missing: ' + text.slice(0, 300))
 })

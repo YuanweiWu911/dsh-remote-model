@@ -29,7 +29,7 @@ const mkServer = (id, host, port, model) => ({
   connection: 'ssh',
   sshHost: host,
   sshPort: 22,
-  sshUser: 'ywwu',
+  sshUser: 'user',
   remoteHost: '127.0.0.1',
   remotePort: port,
   models: [{ id: model, name: model }],
@@ -38,11 +38,11 @@ const mkServer = (id, host, port, model) => ({
 await fsp.writeFile(path.join(tmp, 'servers.json'), JSON.stringify({
   version: 1,
   servers: [
-    mkServer('s1', '192.168.182.124', 8001, 'qwen38-gguf'),
-    mkServer('s2', '192.168.182.124', 8002, 'qwen38-gguf'),
-    mkServer('s4', '192.168.182.124', 8004, 'qwen4-gguf'),
-    mkServer('s3', '192.168.182.125', 8001, 'qwen38-gguf'),
-    mkServer('s5', '192.168.182.125', 8002, 'qwen38-gguf'),
+    mkServer('s1', '192.168.1.124', 8001, 'qwen38-gguf'),
+    mkServer('s2', '192.168.1.124', 8002, 'qwen38-gguf'),
+    mkServer('s4', '192.168.1.124', 8004, 'qwen4-gguf'),
+    mkServer('s3', '192.168.1.125', 8001, 'qwen38-gguf'),
+    mkServer('s5', '192.168.1.125', 8002, 'qwen38-gguf'),
   ],
 }))
 
@@ -108,8 +108,8 @@ for (let attempt = 0; attempt < 100; attempt += 1) {
 }
 
 assert.ok(snapshot && snapshot.servers.length === 2, 'two hosts sampled: ' + JSON.stringify(snapshot))
-const host124 = snapshot.servers.find((s) => s.host === '192.168.182.124')
-const host125 = snapshot.servers.find((s) => s.host === '192.168.182.125')
+const host124 = snapshot.servers.find((s) => s.host === '192.168.1.124')
+const host125 = snapshot.servers.find((s) => s.host === '192.168.1.125')
 assert.ok(host124 && host125, 'both hosts present')
 
 // One entry for 8001, one for 8002, and TWO for the 2-GPU service on 8004.
@@ -123,15 +123,15 @@ assert.equal(m8004.length, 2, '8004 (2-GPU service) has two entries, not one: ' 
 assert.deepEqual(m8004.map((m) => m.gpu.index).sort(), [0, 1], '8004 maps to GPU0 and GPU1')
 
 // Per-port labels: the 8001/8002 cards must NOT carry the qwen4 label of 8004.
-assert.equal(m8001[0].label, 'qwen38-gguf-192.168.182.124-8001')
-assert.equal(m8002[0].label, 'qwen38-gguf-192.168.182.124-8002')
-for (const m of m8004) assert.equal(m.label, 'qwen4-gguf-192.168.182.124-8004')
+assert.equal(m8001[0].label, 'qwen38-gguf-192.168.1.124-8001')
+assert.equal(m8002[0].label, 'qwen38-gguf-192.168.1.124-8002')
+for (const m of m8004) assert.equal(m.label, 'qwen4-gguf-192.168.1.124-8004')
 assert.equal(host124.models[0].model, 'qwen38-gguf', 'model name comes from its own server')
 
 const history = await api('/gpu-history?window=10m')
 const seriesOf = (host, port, gpu) => history.series.find((s) => s.host === host && s.port === port && s.gpu === gpu)
 for (const [port, gpu] of [[8001, 0], [8002, 1], [8004, 0], [8004, 1]]) {
-  const found = seriesOf('192.168.182.124', port, gpu)
+  const found = seriesOf('192.168.1.124', port, gpu)
   assert.ok(found, 'history series missing for 124:' + port + ':gpu' + gpu + ' — keys: '
     + history.series.map((s) => s.host + ':' + s.port + ':' + s.gpu).join(', '))
   assert.ok(found.points.length > 0, 'series has points: ' + port + ':gpu' + gpu)
