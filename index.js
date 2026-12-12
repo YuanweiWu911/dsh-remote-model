@@ -34,8 +34,8 @@ export const inject = ['llm', 'webServer']
 
 const ROUTE_PREFIX = '/dsh-remote-model/api'
 const PROVIDER_PREFIX = 'remote-'
-const USER_AGENT = 'dsh-remote-model/0.4.2'
-const BUILD = '0.4.2+0'
+const USER_AGENT = 'dsh-remote-model/0.4.3'
+const BUILD = '0.4.3+0'
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 
 // Thinking level picker → budget_tokens. The wire protocol (vLLM's Anthropic
@@ -1764,16 +1764,16 @@ function speedView() {
 
 /* ------------------------------------------------------- GPU load monitor */
 // Ported from the dsh-gpu-dashboard plugin (now retired): a live load
-// dashboard for the lab's two GPU servers (four RTX 4090s, one qwen38-gguf
-// llama.cpp server each on ports 8001/8002). The server list is intentionally
-// hardcoded (user decision): the monitor tracks the physical GPUs, not the
-// model-provider configuration in servers.json.
+// dashboard for the lab's GPU servers (RTX 4090s running llama.cpp). The server
+// list is derived from the model-provider configuration in servers.json: every
+// enabled SSH server contributes its remote port, so adding a server in the
+// settings adds it to the monitor after a reload with no code change.
 //
 // The host keeps ONE long-lived SSH connection per server and reuses it for
 // every poll (0.3.2). A poll runs a single compound command that collects the
 // nvidia-smi GPU table, compute-apps, llama-server processes and each
 // endpoint's /slots, so the port -> PID -> GPU UUID -> card mapping needs no
-// extra login. Password auth comes from the constants below.
+// extra login. Password auth comes from the server's stored secret.
 
 // The poll period. Each cycle is anchored to its start time, so a fast cycle
 // (the normal case now that the connection is reused) really does run every
@@ -1787,6 +1787,10 @@ const GPU_EXEC_TIMEOUT_MS = 10000
 const GPU_KEEPALIVE_MS = 10000
 const GPU_CURL_TIMEOUT_S = 3
 
+// Test seam: `apply(ctx, { gpuExec })` replaces the SSH transport with canned
+// output, so the sampler's parsing/mapping can be exercised without a host.
+let gpuExecOverride = null
+
 // Fallback SSH credentials used only when a monitored server entry carries no
 // sshUser / sshPort of its own (defensive; normalised servers always do).
 const GPU_SSH_USER = 'ywwu'
@@ -1795,19 +1799,22 @@ const GPU_SSH_PORT = 22
 /**
  * Derive the GPU-monitor server list from the model-provider configuration
  * (store.servers) instead of a hardcoded list. Every SSH-connected server is
- * grouped by its SSH host, and each host carries the ports (and per-port model
- * names) of every server that runs on it. This is what lets the monitor track
- * ALL remote models automatically — add a server in the settings and it shows
- * up after a reload, with no code change.
+ * grouped by its SSH host, and each host carries the ports (with the model name
+ * and display label of the server that owns each port). This is what lets the
+ * monitor track ALL remote models automatically — add a server in the settings
+ * and it shows up after a reload, with no code change.
+ *
+ * A label belongs to a PORT, not to the host: one physical host can run several
+ * logical servers (e.g. 124:8001 qwen38 and 124:8004 qwen4), and a host-level
+ * label made the qwen4 label leak onto the qwen38 cards.
  *
  * direct-connection servers are skipped: the monitor samples over SSH, so there
  * is nothing to SSH into for them. Disabled servers are also skipped.
  *
- * Returns [{ host, label, sshUser, sshPort, ports: [{ port, model, serverId }] }]
+ * Returns [{ host, label, sshUser, sshPort, ports: [{ port, model, label, serverId }] }]
  */
 function deriveGpuServers() {
   const byHost = new Map()
-  const hostLabel = new Map()
   for (const server of store.servers) {
     if (!server.enabled) continue
     if (server.connection !== 'ssh') continue
@@ -1819,8 +1826,9 @@ function deriveGpuServers() {
     }
     const port = server.remotePort
     if (!(port in entry.ports)) {
-      entry.ports[port] = { port, model: firstModelName(server), serverId: server.id }
-      hostLabel.set(server.sshHost, server.label || server.sshHost)
+      const label = portLabel(server)
+      entry.ports[port] = { port, model: firstModelName(server), label, serverId: server.id }
+      if (entry.label === null) entry.label = label
     }
   }
   const result = []
@@ -1828,13 +1836,18 @@ function deriveGpuServers() {
     const ports = Object.values(entry.ports).sort((a, b) => a.port - b.port)
     result.push({
       host: entry.host,
-      label: hostLabel.get(entry.host) || entry.host,
+      label: entry.label || entry.host,
       sshUser: entry.sshUser,
       sshPort: entry.sshPort,
       ports,
     })
   }
   return result
+}
+
+/** The server's own display label, used per port (falls back to host:port). */
+function portLabel(server) {
+  return server.label || server.sshHost + ':' + server.remotePort
 }
 
 function firstModelName(server) {
@@ -1849,7 +1862,10 @@ const GPU_HISTORY_WINDOWS = { '10m': 600000, '30m': 1800000, '1h': 3600000, '2h'
 const gpuHistory = new Map()
 
 function pushGpuHistory(server, model) {
-  const key = server.host + ':' + model.port
+  // The key carries the GPU index as well as the port: one llama-server process
+  // can own several GPUs, and keying only by host:port made the later GPU's
+  // sample overwrite the earlier one.
+  const key = gpuSeriesKey(server.host, model.port, model.gpu)
   const gpu = model.gpu
   const point = {
     t: Date.now(),
@@ -1861,6 +1877,11 @@ function pushGpuHistory(server, model) {
   arr.push(point)
   while (arr.length > GPU_HISTORY_MAX_POINTS) arr.shift()
   gpuHistory.set(key, arr)
+}
+
+/** History/series key: "host:port:gpuIndex" ("x" when no GPU is mapped). */
+function gpuSeriesKey(host, port, gpu) {
+  return host + ':' + port + ':' + (gpu && Number.isFinite(gpu.index) ? gpu.index : 'x')
 }
 
 // Disk persistence for the trend history: a plugin reload or DSH restart
@@ -1889,6 +1910,9 @@ async function loadGpuHistory() {
   const since = Date.now() - GPU_HISTORY_SPAN_MS
   gpuHistory.clear()
   for (const [key, points] of Object.entries(data)) {
+    // Legacy "host:port" keys predate per-GPU series: they cannot be attributed
+    // to one card, so drop them instead of reviving them as a phony series.
+    if (key.split(':').length < 3) continue
     if (!Array.isArray(points)) continue
     const fresh = points
       .filter((p) => p !== null && typeof p === 'object' && Number.isFinite(p.t) && p.t >= since)
@@ -2092,14 +2116,15 @@ async function pollGpuServer(server) {
   const password = server.ports.length > 0 ? await getPassword(server.ports[0].serverId) : ''
   const sshConfig = { username: server.sshUser, port: server.sshPort, password }
   const portNumbers = server.ports.map((p) => p.port)
-  const r = await gpuSshExec(server.host, gpuRemoteCommand(portNumbers), sshConfig)
+  const exec = gpuExecOverride ?? gpuSshExec
+  const r = await exec(server.host, gpuRemoteCommand(portNumbers), sshConfig)
   if (!r.ok) {
     // Sampling failed (handshake / exec / auth). That is a monitoring gap, not
     // a GPU fault: record "stale" so an unreachable monitor never paints the
     // cards red. Red is reserved for "SSH worked, the endpoint really is down".
     result.error = r.error
     for (const p of server.ports) {
-      const model = { port: p.port, model: p.model, state: 'stale', detail: '采样失败: ' + r.error, gpu: null }
+      const model = { port: p.port, model: p.model, label: p.label, state: 'stale', detail: '采样失败: ' + r.error, gpu: null }
       result.models.push(model)
       pushGpuHistory(server, model)
     }
@@ -2123,12 +2148,16 @@ async function pollGpuServer(server) {
       uuid: parts[5],
     })
   }
-  // pid → gpu uuid
-  const pidGpu = new Map()
+  // pid → gpu uuids. nvidia-smi lists one row per (process, GPU) pair, so a
+  // service spread over several GPUs yields several rows; keep every uuid
+  // instead of letting the last row win (that hid GPU0 of a 2-GPU server).
+  const pidGpus = new Map()
   for (const line of (sec.APP ?? '').split('\n')) {
     const parts = line.split(',').map((s) => s.trim())
     if (parts.length < 3) continue
-    pidGpu.set(parts[0], parts[1])
+    const list = pidGpus.get(parts[0]) ?? []
+    if (!list.includes(parts[1])) list.push(parts[1])
+    pidGpus.set(parts[0], list)
   }
   // port → pid (from the llama-server --port argument)
   const portPid = new Map()
@@ -2142,19 +2171,24 @@ async function pollGpuServer(server) {
   for (const p of server.ports) {
     const status = parseGpuModelStatus(sec['S' + p.port])
     const pid = portPid.get(String(p.port))
-    const uuid = pid ? pidGpu.get(pid) : undefined
-    const gpu = uuid ? gpus.find((g) => g.uuid === uuid) : undefined
-    const model = {
-      port: p.port,
-      model: p.model,
-      state: status.state,
-      detail: status.detail,
-      gpu: gpu
-        ? { index: gpu.index, name: gpu.name, usedMiB: gpu.usedMiB, totalMiB: gpu.totalMiB, utilPct: gpu.utilPct }
-        : null,
+    const uuids = pid ? (pidGpus.get(pid) ?? []) : []
+    const mapped = uuids.map((uuid) => gpus.find((g) => g.uuid === uuid)).filter(Boolean)
+    // One card (and one history line) per GPU the service owns; a port that is
+    // not mapped to a GPU still gets a single "no GPU" entry.
+    for (const gpu of (mapped.length > 0 ? mapped : [null])) {
+      const model = {
+        port: p.port,
+        model: p.model,
+        label: p.label,
+        state: status.state,
+        detail: status.detail,
+        gpu: gpu
+          ? { index: gpu.index, name: gpu.name, usedMiB: gpu.usedMiB, totalMiB: gpu.totalMiB, utilPct: gpu.utilPct }
+          : null,
+      }
+      result.models.push(model)
+      pushGpuHistory(server, model)
     }
-    result.models.push(model)
-    pushGpuHistory(server, model)
   }
   return result
 }
@@ -2176,11 +2210,11 @@ function logGpuStateChanges(prev, next) {
   if (!prev || !Array.isArray(prev.servers)) return
   const before = new Map()
   for (const server of prev.servers) {
-    for (const m of server.models ?? []) before.set(server.host + ':' + m.port, m)
+    for (const m of server.models ?? []) before.set(gpuSeriesKey(server.host, m.port, m.gpu), m)
   }
   for (const server of next) {
     for (const m of server.models ?? []) {
-      const key = server.host + ':' + m.port
+      const key = gpuSeriesKey(server.host, m.port, m.gpu)
       const was = before.get(key)?.state ?? null
       if (was === m.state) continue
       if (m.state === 'stale') gpuLogLine('sample stale ' + key + (m.detail ? ': ' + m.detail : ''))
@@ -2202,7 +2236,7 @@ async function pollGpuAll() {
           host: s.host,
           label: s.label,
           error: e?.message ?? String(e),
-          models: s.ports.map((p) => ({ port: p.port, model: p.model, state: 'stale', detail: String(e?.message ?? e), gpu: null })),
+          models: s.ports.map((p) => ({ port: p.port, model: p.model, label: p.label, state: 'stale', detail: String(e?.message ?? e), gpu: null })),
         }
       }
     }))
@@ -2239,7 +2273,12 @@ function startGpuLoop() {
       // drifting to 5 s + handshake time (which is how it reached 8-13 s).
       const deadline = startedAt + GPU_POLL_MS
       while (generation === gpuLoopGeneration && !gpuStopped && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 250))
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 250)
+          // Never hold an otherwise-idle process (tests, a headless boot) open
+          // just because the monitor is waiting for its next poll.
+          if (typeof timer.unref === 'function') timer.unref()
+        })
       }
     }
   }
@@ -2413,15 +2452,22 @@ async function handle(req, res) {
       const windowKey = url.searchParams.get('window') ?? '30m'
       const spanMs = GPU_HISTORY_WINDOWS[windowKey] ?? GPU_HISTORY_WINDOWS['30m']
       const since = Date.now() - spanMs
-      const labelByHost = new Map(deriveGpuServers().map((s) => [s.host, s.label]))
+      // Labels are per port: one host can run several logical servers whose
+      // labels differ (e.g. 124:8001 qwen38 vs 124:8004 qwen4).
+      const labelByPort = new Map()
+      for (const s of deriveGpuServers()) {
+        for (const p of s.ports) labelByPort.set(s.host + ':' + p.port, p.label)
+      }
       const series = []
       for (const [key, points] of gpuHistory) {
-        const [host, port] = key.split(':')
-        const label = labelByHost.get(host)
+        const [host, port, gpuPart] = key.split(':')
+        if (gpuPart === undefined) continue
+        const label = labelByPort.get(host + ':' + port)
         if (label === undefined) continue
         series.push({
           host,
           port: Number(port),
+          gpu: gpuPart === 'x' ? null : Number(gpuPart),
           label,
           points: points.filter((p) => p.t >= since),
         })
@@ -2688,6 +2734,8 @@ export function apply(ctx, config) {
   if (Number.isFinite(overrides.retryWaitMs) && overrides.retryWaitMs >= 0) {
     tunnelRetryWaitMs = Number(overrides.retryWaitMs)
   }
+  // Test-only: replace the GPU sampler's SSH transport with canned output.
+  if (typeof overrides.gpuExec === 'function') gpuExecOverride = overrides.gpuExec
 
   // The GPU load monitor is independent of the model-provider store: start it
   // unconditionally so it keeps working even if the store fails to load.

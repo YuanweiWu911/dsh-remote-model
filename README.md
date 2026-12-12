@@ -51,8 +51,8 @@
   5 秒采样、最多保留 2 小时）。宿主每 5 秒对每台服务器开一条 SSH 连接（ssh2 密码登录）执行
   单条复合命令，一次采集 nvidia-smi GPU 表、compute-apps、llama-server 进程（--port 参数）
   与各端点 /slots，端口 → PID → GPU UUID → 显卡自动映射。新增 API：`GET /gpu-state`、
-  `GET /gpu-history?window=<10m|30m|1h|2h>`、`POST /gpu-refresh`。0.3.2 起 SSH 连接按主机复用（keepalive），并新增灰灯「采样异常」：它表示本次 SSH 采样失败（如握手超时），不代表 GPU 硬件故障，不再误报红灯。未发布版起服务器清单不再硬编码，而是从 servers.json 的 `ssh` 连接服务器动态派生：按 SSH 主机聚合其远端端口、每端口带自身模型名，SSH 改用每台服务器自己的 sshUser/sshPort 及保存的密码——新增任意远端模型（如 124:8004 的 qwen4-gguf）重启后即自动监控；`direct` 连接与禁用服务器不纳入监控。
-- 「远程监控」快捷按钮（未发布）：对话栏（composer）顶部右上新增一个与右侧边栏「远程监控」
+  `GET /gpu-history?window=<10m|30m|1h|2h>`、`POST /gpu-refresh`。0.3.2 起 SSH 连接按主机复用（keepalive），并新增灰灯「采样异常」：它表示本次 SSH 采样失败（如握手超时），不代表 GPU 硬件故障，不再误报红灯。0.4.3 前的未发布版起服务器清单不再硬编码，而是从 servers.json 的 `ssh` 连接服务器动态派生：按 SSH 主机聚合其远端端口，SSH 改用每台服务器自己的 sshUser/sshPort 及保存的密码——新增任意远端模型（如 124:8004 的 qwen4-gguf）重启后即自动监控；`direct` 连接与禁用服务器不纳入监控。0.4.3 起显示名归属**端口**而非主机（同一台 124 上 qwen38:8001 与 qwen4:8004 各有各的名字，不再互相串），且一个服务跨多张卡时**每张卡各一张卡片、各一条曲线**（历史 key 带 GPU 序号），副标题按当前快照显示「N 路模型（模型名）」。部署这些改动需重启 DSH 生效；前端刷新页面即可。
+- 「远程监控」快捷按钮（0.4.3）：对话栏（composer）顶部右上新增一个与右侧边栏「远程监控」
   徽标同款的 GPU 图标按钮（`conversation.composer.dock` 槽位），点击即调用 dsh-better-sidebar
   打开/聚焦右侧边栏的「远程监控」页，省去手动展开侧栏再切页签。未安装 dsh-better-sidebar 时按钮不可用。
 - 模型选择器颜色（0.1.0+22）：对话框输入框的模型选择栏里，远程模型按可用性着色——绿色=

@@ -1,5 +1,30 @@
 # Changelog — dsh-remote-model
 
+## 0.4.3 — 远程监控：标签按端口归属 + 多卡服务每张卡一张卡片
+
+用户反馈两个问题：124:8001 上显示成了 `qwen4-gguf-192.168.182.124-8004`（模型名与服务号
+对不上）；124:8004 的 qwen4-gguf 同时占用 GPU1 与 GPU0，但页面只显示 GPU1。
+
+- 标签原先按 **SSH 主机**取：`deriveGpuServers()` 用 `hostLabel` 记录同主机最后一台服务器的
+  label，124 主机上先遍历到 qwen4-8004 时，它的 label 就盖到了 qwen38:8001 的卡片上。
+  改为标签属于 **端口**：每个 port 记录自己所属服务器的 label（`portLabel()`，缺省回退
+  `host:port`），卡片标题、`/gpu-history` 的 series label 都按 `host:port` 取。
+- 一个 llama-server 可以横跨多张卡：nvidia-smi 的 compute-apps 对 (进程, GPU) 各一行，
+  旧代码 `pidGpu.set()` 让后一行覆盖前一行，只剩最后一张卡。改为 `pidGpus` 记录每个 PID 的
+  **全部** GPU UUID；每个端口按映射到的每张卡各生成一张卡片（未映射的端口仍是一张「无 GPU」卡）。
+- 历史/曲线 key 从 `host:port` 改为 `host:port:gpuIndex`（无卡为 `x`），否则同一服务第二张卡
+  的采样会覆盖第一张卡；`/gpu-history` 的 series 增加 `gpu` 字段，客户端按 `host:port:gpu`
+  匹配折线与配色（配色仍按排序后分配，多卡时颜色稳定）。旧版 `host:port` 形式的历史 key
+  无法归属到具体卡，加载时丢弃，不再复活成假折线。
+- 页面副标题不再写死「4 路 qwen38-gguf 模型」，改为按当前快照显示
+  `{{routes}} 路模型（{{models}}）`，新增/删除服务器后自动跟随。
+- 新增 `test/gpu-sampling.mjs`：用 `apply(ctx, { gpuExec })` 注入假 SSH 输出，验证同主机
+  两个端口的标签互不串、一个 PID 映射两张卡时生成两张卡片且历史 key 各自独立。测试全部通过
+  （gpu-sampling / reload / client / smoke / boot / health / naming / tunnel）。
+- 采样循环的空闲等待 timeout 改用 `unref()`，避免测试或 headless 启动被监控循环拖住不退出。
+- 版本号升到 0.4.3：package.json、package-lock.json、index.js（USER_AGENT、BUILD=0.4.3+0）。
+  宿主侧改动需重启 DSH 生效；前端刷新页面即可。
+
 ## 未发布 — 远程监控负载历史折线改为彩虹色
 
 右侧栏「远程监控」的负载历史折线图（GPU 利用率 %、显存 %）颜色从原来固定的 4 色

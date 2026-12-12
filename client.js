@@ -191,7 +191,8 @@ window.__ModuleLoader__.load({
         testHint: '测试只验证连通性，不会保存配置。',
         gpuNav: '远程监控',
         gpuTitle: '远程监控',
-        gpuSubtitle: '4 路 qwen38-gguf 模型 · GPU 利用率与运行状态',
+        gpuSubtitle: '{{routes}} 路模型（{{models}}）· GPU 利用率与运行状态',
+        gpuSubtitleEmpty: 'GPU 利用率与运行状态',
         gpuIdle: '空闲',
         gpuBusy: '占用',
         gpuFault: '故障',
@@ -361,7 +362,8 @@ window.__ModuleLoader__.load({
         testHint: 'Testing only checks connectivity; nothing is saved.',
         gpuNav: 'Remote monitoring',
         gpuTitle: 'Remote monitoring',
-        gpuSubtitle: '4 × qwen38-gguf models · GPU utilization and status',
+        gpuSubtitle: '{{routes}} model routes ({{models}}) · GPU utilization and status',
+        gpuSubtitleEmpty: 'GPU utilization and status',
         gpuIdle: 'idle',
         gpuBusy: 'busy',
         gpuFault: 'fault',
@@ -1822,10 +1824,14 @@ window.__ModuleLoader__.load({
             .then((payload) => {
               if (!alive) return
               if (payload && payload.ok && Array.isArray(payload.series)) {
-                // Normalize {host, port, points}[] into the "host:port" map the
-                // charts expect.
+                // Normalize {host, port, gpu, points}[] into the
+                // "host:port:gpu" map the charts expect.
                 const map = {}
-                for (const s of payload.series) map[s.host + ':' + s.port] = s.points
+                // One series per GPU: the key carries the GPU index because a
+                // multi-GPU service has one line per card.
+                for (const s of payload.series) {
+                  map[s.host + ':' + s.port + ':' + (s.gpu === null || s.gpu === undefined ? 'x' : s.gpu)] = s.points
+                }
                 setData(map)
                 setNow(Date.now())
               }
@@ -1839,10 +1845,10 @@ window.__ModuleLoader__.load({
 
       const models = props.models || []
       const windowMs = GPU_HISTORY_WINDOWS[windowKey]
-      // Assign colours by sorted host:port so a GPU keeps its colour even if
-      // the snapshot order changes between polls.
+      // Assign colours by sorted host:port:gpu so a GPU keeps its colour even
+      // if the snapshot order changes between polls.
       const ordered = models
-        .map((m) => ({ ...m, key: m.serverHost + ':' + m.port }))
+        .map((m) => ({ ...m, key: m.serverHost + ':' + m.port + ':' + (m.gpuIndex === null || m.gpuIndex === undefined ? 'x' : m.gpuIndex) }))
         .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
       const series = ordered.map((m, i) => ({
         key: m.key,
@@ -1905,26 +1911,40 @@ window.__ModuleLoader__.load({
       const servers = snap && Array.isArray(snap.servers) ? snap.servers : []
       const cards = []
       const flatModels = []
+      const routeKeys = new Set()
+      const modelNames = new Set()
       for (const server of servers) {
         for (const model of Array.isArray(server.models) ? server.models : []) {
+          // The label belongs to the port's own server, not to the host: one
+          // host may run several logical servers (fail back to the host label
+          // for snapshots produced before per-port labels existed).
+          const gpuIndex = model.gpu && Number.isFinite(model.gpu.index) ? model.gpu.index : null
+          const label = model.label || server.label
+          // A multi-GPU service yields one entry per card, so the key must carry
+          // the GPU index or the second card reuses the first one's slot.
           cards.push(h(GpuModelCard, {
-            key: server.host + ':' + model.port,
+            key: server.host + ':' + model.port + ':' + (gpuIndex === null ? 'x' : gpuIndex),
             model,
-            label: server.label,
+            label,
           }))
+          routeKeys.add(server.host + ':' + model.port)
+          if (model.model) modelNames.add(model.model)
           flatModels.push({
             serverHost: server.host,
-            label: server.label,
+            label,
             port: model.port,
-            gpuIndex: model.gpu ? model.gpu.index : null,
+            gpuIndex,
           })
         }
       }
+      const subtitle = snap && routeKeys.size > 0
+        ? t('gpuSubtitle', { routes: routeKeys.size, models: [...modelNames].join(' / ') })
+        : t('gpuSubtitleEmpty')
 
       return h('div', { style: gpuStyles.wrap },
         h('div', { style: gpuStyles.head },
           h('span', { style: gpuStyles.title }, t('gpuTitle')),
-          h('span', { style: gpuStyles.subtitle }, t('gpuSubtitle'))),
+          h('span', { style: gpuStyles.subtitle }, subtitle)),
         error && !snap
           ? h('div', { style: gpuStyles.note }, error === 'network' ? t('gpuPollError') : t('gpuNoData'))
           : null,

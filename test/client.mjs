@@ -96,19 +96,24 @@ const statePayload = {
   log: [{ at: Date.now(), text: 'loaded 1 server(s)' }],
 }
 
-// GPU fixtures: four models (two per host, two GPUs per host) and a history
-// series for every host:port. One util sample is null to prove the line
-// breaks instead of interpolating across a sampling gap.
+// GPU fixtures: five model routes over two hosts. Host 124 runs three of them
+// (two qwen38 routes plus the qwen4 route on 8004), and the 8004 service owns
+// BOTH GPUs of that host, so it yields two entries (one per card). One util
+// sample is null to prove the line breaks instead of interpolating across a
+// sampling gap. Labels are per route: they must not leak between routes that
+// share a host.
 const gpuSnapshot = {
   ts: Date.now(),
   servers: [
-    { host: '192.168.182.124', label: '124', models: [
-      { port: 8001, model: 'qwen38-gguf', state: 'busy', detail: '2 req', gpu: { index: 0, name: 'RTX 4090', usedMiB: 20480, totalMiB: 24564, utilPct: 88 } },
-      { port: 8002, model: 'qwen38-gguf', state: 'idle', detail: '', gpu: { index: 1, name: 'RTX 4090', usedMiB: 1024, totalMiB: 24564, utilPct: 3 } },
+    { host: '192.168.182.124', label: 'qwen38-gguf-192.168.182.124-8001', models: [
+      { port: 8001, model: 'qwen38-gguf', label: 'qwen38-gguf-192.168.182.124-8001', state: 'busy', detail: '2 req', gpu: { index: 0, name: 'RTX 4090', usedMiB: 20480, totalMiB: 24564, utilPct: 88 } },
+      { port: 8002, model: 'qwen38-gguf', label: 'qwen38-gguf-192.168.182.124-8002', state: 'idle', detail: '', gpu: { index: 1, name: 'RTX 4090', usedMiB: 1024, totalMiB: 24564, utilPct: 3 } },
+      { port: 8004, model: 'qwen4-gguf', label: 'qwen4-gguf-192.168.182.124-8004', state: 'busy', detail: 'processing', gpu: { index: 0, name: 'RTX 4090', usedMiB: 12288, totalMiB: 24564, utilPct: 32 } },
+      { port: 8004, model: 'qwen4-gguf', label: 'qwen4-gguf-192.168.182.124-8004', state: 'busy', detail: 'processing', gpu: { index: 1, name: 'RTX 4090', usedMiB: 12288, totalMiB: 24564, utilPct: 35 } },
     ] },
-    { host: '192.168.182.125', label: '125', models: [
-      { port: 8001, model: 'qwen38-gguf', state: 'busy', detail: '', gpu: { index: 0, name: 'RTX 4090', usedMiB: 18432, totalMiB: 24564, utilPct: 71 } },
-      { port: 8002, model: 'qwen38-gguf', state: 'busy', detail: '', gpu: { index: 1, name: 'RTX 4090', usedMiB: 8192, totalMiB: 24564, utilPct: 45 } },
+    { host: '192.168.182.125', label: 'qwen38-gguf-192.168.182.125-8001', models: [
+      { port: 8001, model: 'qwen38-gguf', label: 'qwen38-gguf-192.168.182.125-8001', state: 'busy', detail: '', gpu: { index: 0, name: 'RTX 4090', usedMiB: 18432, totalMiB: 24564, utilPct: 71 } },
+      { port: 8002, model: 'qwen38-gguf', label: 'qwen38-gguf-192.168.182.125-8002', state: 'busy', detail: '', gpu: { index: 1, name: 'RTX 4090', usedMiB: 8192, totalMiB: 24564, utilPct: 45 } },
     ] },
   ],
 }
@@ -120,10 +125,12 @@ const gpuPoints = (base, gapSeries) => [0, 1, 2, 3, 4].map((i) => ({
   s: 'busy',
 }))
 const gpuHistorySeries = [
-  { host: '192.168.182.124', port: 8001, label: '124', points: gpuPoints(40) },
-  { host: '192.168.182.124', port: 8002, label: '124', points: gpuPoints(20) },
-  { host: '192.168.182.125', port: 8001, label: '125', points: gpuPoints(50) },
-  { host: '192.168.182.125', port: 8002, label: '125', points: gpuPoints(30, true) },
+  { host: '192.168.182.124', port: 8001, gpu: 0, label: 'qwen38-gguf-192.168.182.124-8001', points: gpuPoints(40) },
+  { host: '192.168.182.124', port: 8002, gpu: 1, label: 'qwen38-gguf-192.168.182.124-8002', points: gpuPoints(20) },
+  { host: '192.168.182.124', port: 8004, gpu: 0, label: 'qwen4-gguf-192.168.182.124-8004', points: gpuPoints(30) },
+  { host: '192.168.182.124', port: 8004, gpu: 1, label: 'qwen4-gguf-192.168.182.124-8004', points: gpuPoints(25) },
+  { host: '192.168.182.125', port: 8001, gpu: 0, label: 'qwen38-gguf-192.168.182.125-8001', points: gpuPoints(50) },
+  { host: '192.168.182.125', port: 8002, gpu: 1, label: 'qwen38-gguf-192.168.182.125-8002', points: gpuPoints(30, true) },
 ]
 globalThis.fetch = async (url, init = {}) => {
   const target = String(url)
@@ -608,31 +615,37 @@ await check('sidebar tab renders the GPU monitoring dashboard', async () => {
   assert(!text.includes('模型数：'), 'removed server-status list must not render: ' + text.slice(0, 300))
 })
 
-await check('history draws one util chart and one VRAM chart, four GPU lines each', async () => {
+await check('history draws one util chart and one VRAM chart, one line per GPU', async () => {
   instances.clear()
   requests.length = 0
   const chartTree = await mount(React.createElement(Tab, { visible: true }))
   const text = collectText(chartTree).join(' ')
   assert(text.includes('负载历史'), 'history section title missing')
-  for (const label of ['124 · GPU0', '124 · GPU1', '125 · GPU0', '125 · GPU1']) {
-    assert(text.includes(label), 'legend label missing: ' + label)
-  }
+  // Per-route labels: the 124 host runs qwen38 (8001/8002) AND qwen4 (8004), so
+  // each card/legend item must carry its own route's label, never the host one.
+  assert(text.includes('qwen38-gguf-192.168.182.124-8001'), 'qwen38 124:8001 card/label missing: ' + text.slice(0, 600))
+  assert(text.includes('qwen4-gguf-192.168.182.124-8004 · GPU0'), 'qwen4 GPU0 card missing')
+  assert(text.includes('qwen4-gguf-192.168.182.124-8004 · GPU1'), 'qwen4 GPU1 card missing')
+  assert(!text.includes('qwen4-gguf-192.168.182.124-8004 · GPU0 · '), 'duplicate GPU suffix')
+  // Header count/model names are derived from the snapshot, not hardcoded.
+  assert(text.includes('5 路模型'), 'route count not derived: ' + text.slice(0, 300))
+  assert(text.includes('qwen38-gguf / qwen4-gguf'), 'model names not derived: ' + text.slice(0, 300))
   const charts = collectNodes(chartTree, (node) => node.type === 'svg' && typeof node.props['aria-label'] === 'string')
   const util = charts.find((node) => node.props['aria-label'] === 'GPU 利用率')
   const vram = charts.find((node) => node.props['aria-label'] === '显存占用')
   assert(util, 'GPU util chart missing')
   assert(vram, 'VRAM chart missing')
   const strokes = (svg) => collectNodes(svg, (node) => node.type === 'path').map((path) => path.props.stroke)
-  const firstFour = ['#e11d48', '#f59e0b', '#84cc16', '#10b981']
-  for (const color of firstFour) {
+  const sixColors = ['#e11d48', '#f59e0b', '#84cc16', '#10b981', '#06b6d4', '#3b82f6']
+  for (const color of sixColors) {
     assert(strokes(util).filter((s) => s === color).length === 1, 'util chart missing line ' + color)
     assert(strokes(vram).filter((s) => s === color).length === 1, 'VRAM chart missing line ' + color)
   }
-  assert(strokes(util).length === 4, 'expected 4 util lines, got ' + strokes(util).length)
-  assert(strokes(vram).length === 4, 'expected 4 VRAM lines, got ' + strokes(vram).length)
+  assert(strokes(util).length === 6, 'expected 6 util lines, got ' + strokes(util).length)
+  assert(strokes(vram).length === 6, 'expected 6 VRAM lines, got ' + strokes(vram).length)
   // The 125:8002 util series has a null sample: the line must break into two
   // subpaths instead of drawing across the gap.
-  const gapLine = collectNodes(util, (node) => node.type === 'path' && node.props.stroke === '#10b981')[0]
+  const gapLine = collectNodes(util, (node) => node.type === 'path' && node.props.stroke === '#3b82f6')[0]
   const moves = String(gapLine.props.d).match(/M/g) ?? []
   assert(moves.length === 2, 'util gap line should have 2 subpaths, got ' + moves.length)
 })
