@@ -623,7 +623,8 @@ await check('history draws one util chart and one VRAM chart, four GPU lines eac
   assert(util, 'GPU util chart missing')
   assert(vram, 'VRAM chart missing')
   const strokes = (svg) => collectNodes(svg, (node) => node.type === 'path').map((path) => path.props.stroke)
-  for (const color of ['#dc2626', '#eab308', '#2563eb', '#16a34a']) {
+  const firstFour = ['#e11d48', '#f59e0b', '#84cc16', '#10b981']
+  for (const color of firstFour) {
     assert(strokes(util).filter((s) => s === color).length === 1, 'util chart missing line ' + color)
     assert(strokes(vram).filter((s) => s === color).length === 1, 'VRAM chart missing line ' + color)
   }
@@ -631,7 +632,7 @@ await check('history draws one util chart and one VRAM chart, four GPU lines eac
   assert(strokes(vram).length === 4, 'expected 4 VRAM lines, got ' + strokes(vram).length)
   // The 125:8002 util series has a null sample: the line must break into two
   // subpaths instead of drawing across the gap.
-  const gapLine = collectNodes(util, (node) => node.type === 'path' && node.props.stroke === '#16a34a')[0]
+  const gapLine = collectNodes(util, (node) => node.type === 'path' && node.props.stroke === '#10b981')[0]
   const moves = String(gapLine.props.d).match(/M/g) ?? []
   assert(moves.length === 2, 'util gap line should have 2 subpaths, got ' + moves.length)
 })

@@ -1522,9 +1522,27 @@ window.__ModuleLoader__.load({
       util: '#f97316',
     }
 
-    // One colour per GPU line in the combined history charts: red, yellow,
-    // blue, green (in GPU order).
-    const GPU_SERIES_COLORS = ['#dc2626', '#eab308', '#2563eb', '#16a34a']
+    // One colour per GPU line in the combined history charts. Picked along the
+    // rainbow so consecutive lines stay visually distinct even when there are
+    // more than a handful of models; the palette wraps silently past its length.
+    const GPU_SERIES_COLORS = [
+      '#e11d48', // rose
+      '#f59e0b', // amber
+      '#84cc16', // lime
+      '#10b981', // emerald
+      '#06b6d4', // cyan
+      '#3b82f6', // blue
+      '#8b5cf6', // violet
+      '#ec4899', // pink
+      '#f97316', // orange
+      '#22c55e', // green
+      '#0ea5e9', // sky
+      '#a855f7', // purple
+      '#ef4444', // red
+      '#eab308', // yellow
+      '#14b8a6', // teal
+      '#6366f1', // indigo
+    ]
 
     const GPU_STATE_META = {
       idle: { key: 'gpuIdle', color: GPU_COLORS.idle },
