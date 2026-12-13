@@ -1,5 +1,82 @@
 # Changelog — dsh-remote-model
 
+## 0.4.6 — 「响应探测」从设置页状态卡片移到侧栏「远程监控」页（显存曲线下方）
+
+用户需求：HTTP 直连服务器的响应探测曲线原来在设置页的服务器卡片里，查看时要先进设置页；
+希望把它移到右侧边栏的「远程监控」页，和 GPU 负载放在一起，位置在「显存占用」曲线下面。
+
+- 设置页「状态」页签的服务器卡片不再渲染「响应探测」区块；`direct` 服务器卡片只保留连通性、
+  模型可调用性与错误信息。
+- 侧栏「远程监控」页在「负载历史」（GPU 利用率 + 显存占用）下面新增响应探测卡片：每台 `direct`
+  服务器一张卡片，标题旁标出服务器显示名；首字节（黄）/ 总耗时（蓝）趋势图、10m/30m/1h/2h 窗口
+  切换、「探测一次」按钮与「端点繁忙」等文案保持原样。
+- 探测卡片跟随侧栏页签的可见性：页签隐藏时不再轮询 `/state` 和 `/response-history`；页签重新
+  可见后自动恢复。没有 SSH 服务器、因此没有 GPU 历史时，探测卡片仍然显示。
+- 服务端接口未改动（仍是 `GET /response-history`、`POST /response-probe`）；`direct` 列表改为从
+  `GET /state` 取，因为 `/gpu-state` 只覆盖 SSH 服务器。
+- `test/client.mjs`：探测断言改为挂载侧栏页签，新增「探测图在显存图之后」「设置页不再出现探测」
+  「隐藏页签不轮询 `/state`、`/response-history`」「仅有直连服务器时仍显示探测卡片」四组断言；全部测试通过（smoke / client / health /
+  naming / boot / reload / tunnel / gpu-sampling / pinned / response-probe）。
+- 版本号升到 0.4.6：package.json、package-lock.json、index.js（USER_AGENT、BUILD=0.4.6+0）。
+  前端刷新页面即可看到；宿主接口未变，无需重启 DSH。
+
+## 0.4.5 — HTTP 直连服务器新增「响应探测」：用一次真实极小请求当负载代理指标
+
+用户需求：通过 HTTP 直连 NTSC tcluster（`https://tcluster.ntsc.ac.cn:10443/ntsc/v1`）接入
+`DeepSeek-V4.1-Flash-1017` 后，看不到 GPU/显存占用，想知道端点当前是否繁忙、排队多深。
+
+根因：GPU/显存监控靠 SSH + nvidia-smi，只覆盖 `ssh` 服务器；`direct` 服务器没有任何负载信号。
+而 `/v1/models` 是廉价列表接口（网关可能直接缓存回复），响应快慢不等于模型队列空闲，
+所以不能复用它当负载指标。
+
+- 宿主每 60 秒对每个启用的 `direct` 服务器发一次真实 `POST /v1/messages`（`max_tokens: 1`，
+  流式），记录两项用户真正能感知的延迟：**首字节**（读到第一帧 SSE 的时间，反映排队/准入）
+  与**总耗时**（流关闭时间，反映准入 + prefill + 1 token）。SSH 服务器不做这类探测（已有 GPU 面板）；
+  探测复用该服务器已保存的 Key，不新增凭据。
+- 失败本身是数据点：HTTP 429/503 记为「端点繁忙」，其他 HTTP 状态记为失败，超时（30 秒）记为
+  0 状态并保留错误文本；历史按服务器保留最近 1440 个点（默认 1 分钟一个 ≈ 24 小时）。
+- 配置项 `responseProbeIntervalMs` 可覆盖采样间隔（最小 5 秒，默认 60000）；设 0 关闭后台采样
+  （手动按钮仍可用）；服务器被禁用时自动跳过。
+- 设置页状态卡片（仅 `direct` 服务器）新增「响应探测」区块：首字节（黄）/ 总耗时（蓝）趋势图，
+  10m/30m/1h/2h 窗口切换，「探测一次」按钮即时采样；失败点画在基线红点，429 显示为「端点繁忙」。
+- 新增接口：`GET /response-history?window=`、`POST /response-probe {id}`。
+- 新增 `test/response-probe.mjs`：假流式端点验证首字节/总耗时分段、429 归类、SSH 服务器 400、
+  未知 id 404、窗口过滤与非法窗口降级；`test/client.mjs` 新增 4 组断言（趋势图只出现在 direct 卡片、
+  按钮真的 POST、429 文案、窗口切换重新请求）。全部测试通过（smoke / client / health / naming /
+  boot / reload / tunnel / gpu-sampling / pinned / response-probe）。
+- 版本号升到 0.4.5：package.json、package-lock.json、index.js（USER_AGENT、BUILD=0.4.5+0）。
+- 注意：宿主半改动需要重启 DSH 才会加载（旧进程仍跑 0.4.4 的探针逻辑），前端刷新页面即可看到新卡片。
+
+## 0.4.4 — 新增模型页可手填模型名称并锁定，适配「/v1/models 每次只返回一个模型」的端点
+
+用户反馈：通过 HTTP 接入 NTSC tcluster（`https://tcluster.ntsc.ac.cn:10443/ntsc/v1`）时，
+配置好的 `DeepSeek-V4-Flash-0731` 过一会儿就被改成别的模型名（日志里 `srv-vrba` 每 20 秒
+改名一次）。根因不是协议不通——`POST /ntsc/v1/messages` 返回 200——而是该端点的
+`GET /v1/models` 每次请求只随机返回一个模型（实测连续三次分别是 Qwen3-VL-8B-Instruct、
+Qwen3-Embedding-8B、DeepSeek-V4.1-Flash-1017）。`reconcileModelId()` 看到「配置 1 个、远端
+也只 1 个、名字不同」，就当成旧名字自动改写并落盘；状态页同时永久报「模型 ID 与远端不一致」。
+
+- 模型配置新增 `pinned: true`（`servers.json` 可直接手改）。锁定模型的 ID 是用户判定，
+  后台探测与「同步模型名」都不再改写它：`mismatchOf()` 只用非锁定模型做一致性判断，
+  全锁定时直接返回空；`reconcileModelId()` 的改名集合排除锁定项；`planModelSync()` 对锁定
+  项只更新 `contextWindow`/`maxTokens` 等事实，不再追加远端列表里的其它模型。
+- 「新增模型」页 direct 模式新增「模型名称（可选）」：留空＝维持原行为（自动导入端点列出的
+  全部模型）；填写＝只保存这一个模型并锁定，保存时的自动探测不会再覆盖它。
+- 「已有模型」页每行新增「模型名称…」，可给已保存服务器改成单个锁定模型（同样只保留一个）。
+- 「测试连接」在填了模型名称时会额外真发一次极小 `/v1/messages`（max_tokens 8，30 秒超时），
+  能同时验证 Key、模型名与协议；失败信息带上 HTTP 状态与响应片段，并点名是哪个模型。
+  留空模型名称时仍只读 `/v1/models`。
+- 状态页对锁定模型显示「（已锁定）」，不再因远端轮换显示「未检测到」，也不再弹
+  「模型 ID 与远端不一致／远端另有未登记模型」横幅；可调用性仍按端点在线判断。
+- 新增 `test/pinned.mjs`：用每次只返回一个模型的假端点验证锁定 ID 跨 4 轮探测不被改名、
+  `/models/sync` 零改动、`/test` 真的调用 `/v1/messages`、失败错误点名模型、且非锁定服务器
+  仍保留原来的「陈旧模型名自动改名」行为。`test/client.mjs` 新增三组断言：已有模型页
+  「模型名称…」对话框只钉住一台服务器、锁定模型的「已锁定/不误报」渲染、新增模型页 direct
+  模式下填写名称后 `/test` 与保存都只带这一个 pinned 模型。全部测试通过
+  （smoke / client / health / naming / boot / reload / tunnel / gpu-sampling / pinned）。
+- 版本号升到 0.4.4：package.json、package-lock.json、index.js（USER_AGENT、BUILD=0.4.4+0）。
+  宿主侧改动需重启 DSH 生效；前端刷新页面即可。
+
 ## 0.4.3 — 远程监控：标签按端口归属 + 多卡服务每张卡一张卡片
 
 用户反馈两个问题：124:8001 上显示成了 `qwen4-gguf-192.168.1.124-8004`（模型名与服务号

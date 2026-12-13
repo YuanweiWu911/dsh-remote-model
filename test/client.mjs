@@ -25,6 +25,8 @@ async function check(name, fn) {
 function assert(condition, message) {
   if (!condition) throw new Error(message)
 }
+assert.equal = (actual, expected, message) => assert(Object.is(actual, expected),
+  message ?? ('expected ' + JSON.stringify(expected) + ', got ' + JSON.stringify(actual)))
 
 // ---- fake host API -------------------------------------------------------
 const requests = []
@@ -132,6 +134,16 @@ const gpuHistorySeries = [
   { host: '192.168.1.125', port: 8001, gpu: 0, label: 'qwen38-gguf-192.168.1.125-8001', points: gpuPoints(50) },
   { host: '192.168.1.125', port: 8002, gpu: 1, label: 'qwen38-gguf-192.168.1.125-8002', points: gpuPoints(30, true) },
 ]
+// Response-probe fixtures: one healthy sample, one 429 (no latency at all: the
+// line must break, the dot must stay), one healthy sample. The last sample is
+// what the status line above the chart reports.
+const probeT0 = Date.now()
+let responsePoints = [
+  { t: probeT0 - 120000, ttft: 520, ms: 1300, ok: true, status: 200 },
+  { t: probeT0 - 60000, ttft: null, ms: null, ok: false, status: 429 },
+  { t: probeT0 - 1000, ttft: 380, ms: 800, ok: true, status: 200 },
+]
+let emptyGpuSnapshot = false
 globalThis.fetch = async (url, init = {}) => {
   const target = String(url)
   requests.push({ url: target, method: init.method ?? 'GET', body: init.body ? JSON.parse(init.body) : undefined })
@@ -141,8 +153,15 @@ globalThis.fetch = async (url, init = {}) => {
   if (target.endsWith('/password')) payload = { ok: true }
   if (target.endsWith('/tunnel')) payload = { ok: true, status: 'ready' }
   if (target.endsWith('/history/connect')) payload = { ok: true, results: [{ key: 'k', id: 'demo', ok: true, error: null }] }
-  if (target.includes('/gpu-state')) payload = { ok: true, snapshot: gpuSnapshot }
+  if (target.includes('/gpu-state')) payload = { ok: true, snapshot: emptyGpuSnapshot ? { ts: Date.now(), servers: [] } : gpuSnapshot }
   if (target.includes('/gpu-history')) payload = { ok: true, window: '30m', series: gpuHistorySeries }
+  if (target.includes('/response-history')) {
+    payload = { ok: true, window: '30m', intervalMs: 60000, series: [{ id: 'demo', label: '演示服务器', points: responsePoints }] }
+  }
+  if (target.endsWith('/response-probe')) {
+    const point = responsePoints[responsePoints.length - 1]
+    payload = { ok: point.ok, point, health: statePayload.health.demo }
+  }
   return { ok: true, status: 200, json: async () => payload }
 }
 globalThis.setInterval = () => 0
@@ -259,13 +278,13 @@ async function flush() {
   await new Promise(resolve => setTimeout(resolve, 0))
 }
 
-async function mount(element) {
+async function mount(element, instanceKey = 'root') {
   let tree = null
   for (let pass = 0; pass < 10; pass += 1) {
     needRender = false
     const previous = currentInstance
     currentInstance = null
-    tree = renderNode(element, 'root')
+    tree = renderNode(element, instanceKey)
     currentInstance = previous
     const effects = pendingEffects.splice(0)
     for (const effect of effects) effect()
@@ -539,6 +558,34 @@ await check('ssh connect opens the tunnel then probes the server', async () => {
   assert(probe, 'no POST /probe after the tunnel')
 })
 
+await check('model name dialog pins one model for a saved server', async () => {
+  const buttons = collectExactClickables(tree, '模型名称…')
+  assert(buttons.length === 2, 'expected one 模型名称 button per saved server, got ' + buttons.length)
+  await buttons[0].props.onClick()
+  await flush()
+  tree = await mount(React.createElement(Section, {}))
+  assert(pageText().includes('设置模型名称'), 'dialog title missing: ' + pageText().slice(0, 300))
+  const input = collectInputsByValue(tree, 'fake-model')[0]
+  assert(input, 'dialog input not prefilled with the current id: ' + collectValues(tree).join(','))
+  input.props.onChange({ target: { value: 'DeepSeek-V4-Flash-0731' } })
+  tree = await mount(React.createElement(Section, {}))
+  requests.length = 0
+  const save = findExactClickable(tree, '保存模型名称')
+  assert(save, 'no 保存模型名称 button')
+  await save.props.onClick()
+  await flush()
+  const posted = requests.find(request => request.url.endsWith('/servers') && request.method === 'POST')
+  assert(posted, 'no POST /servers; requests: ' + requests.map(r => r.method + ' ' + r.url).join(', '))
+  const changed = posted.body.servers.find(server => server.id === 'demo')
+  assert.equal(changed.models.length, 1, 'pinned save must keep one model: ' + JSON.stringify(changed.models))
+  assert.equal(changed.models[0].id, 'DeepSeek-V4-Flash-0731')
+  assert.equal(changed.models[0].pinned, true, 'model must be pinned: ' + JSON.stringify(changed.models[0]))
+  const untouched = posted.body.servers.find(server => server.id === 'lab124')
+  assert(untouched.models.length === 2, 'other servers must keep their models: ' + JSON.stringify(untouched.models))
+  tree = await mount(React.createElement(Section, {}))
+  assert(!pageText().includes('设置模型名称'), 'dialog should close after saving')
+})
+
 await check('history auto-connect posts an empty body', async () => {
   const button = findClickable(tree, '全部自动连接')
   requests.length = 0
@@ -591,6 +638,60 @@ await check('save-and-enable appends exactly one server', async () => {
   assert(added.connection === 'ssh', 'new server connection is ' + added.connection)
   assert(Array.isArray(added.models) && added.models.length === 1 && added.models[0].id === 'fake-model',
     'blank model ID should resolve from /test: ' + JSON.stringify(added.models))
+})
+
+await check('a pinned model is shown as locked, not as missing', async () => {
+  const originalModels = statePayload.servers[0].models
+  const originalHealth = statePayload.health.demo
+  statePayload.servers[0].models = [{ id: 'DeepSeek-V4-Flash-0731', name: 'DeepSeek-V4-Flash-0731', pinned: true }]
+  statePayload.servers[0].mismatch = null
+  // A rotating endpoint answers with some other model: that must be harmless.
+  statePayload.health.demo = { state: 'online', error: null, models: ['Qwen3.6-27B'], checkedAt: Date.now(), latencyMs: 5 }
+  // Fresh instance: its mount effect reloads /state, so the pinned fixture is seen.
+  tree = await mount(React.createElement(Section, {}), 'pinned-status')
+  const text = pageText()
+  assert(text.includes('已锁定'), 'locked marker missing: ' + text.slice(0, 400))
+  assert(text.includes('模型可调用'), 'pinned model should count as callable: ' + text.slice(0, 400))
+  assert(!text.includes('未检测到'), 'pinned model must not be marked missing: ' + text.slice(0, 400))
+  assert(!text.includes('配置与远端不一致'), 'pinned model must not raise the mismatch banner: ' + text.slice(0, 400))
+  statePayload.servers[0].models = originalModels
+  statePayload.servers[0].mismatch = null
+  statePayload.health.demo = originalHealth
+})
+
+await check('new-server direct mode pins the typed model name for test and save', async () => {
+  tree = await mount(React.createElement(Section, {}))
+  await openPage('新增模型')
+  const connection = collectNodes(tree, node => node.type === 'select' && node.props.value === 'ssh')[0]
+  assert(connection, 'connection select missing')
+  connection.props.onChange({ target: { value: 'direct' } })
+  tree = await mount(React.createElement(Section, {}))
+  const text = pageText()
+  assert(text.includes('模型名称（可选）'), 'model name field missing in direct mode: ' + text.slice(0, 400))
+  const nameInput = collectNodes(tree, node => node.type === 'input' && node.props.placeholder === '例如 DeepSeek-V4-Flash-0731')[0]
+  assert(nameInput, 'model name input missing; placeholders: '
+    + collectNodes(tree, node => node.type === 'input').map(node => node.props.placeholder).join('|'))
+  nameInput.props.onChange({ target: { value: 'DeepSeek-V4-Flash-0731' } })
+  tree = await mount(React.createElement(Section, {}))
+  requests.length = 0
+  await findExactClickable(tree, '测试连接').props.onClick()
+  await flush()
+  const tested = requests.find(request => request.url.endsWith('/test') && request.method === 'POST')
+  assert(tested, 'no POST /test; requests: ' + requests.map(r => r.method + ' ' + r.url).join(', '))
+  assert.equal(tested.body.server.connection, 'direct')
+  assert.equal(tested.body.server.models.length, 1, 'typed name must be the only model: ' + JSON.stringify(tested.body.server.models))
+  assert.equal(tested.body.server.models[0].id, 'DeepSeek-V4-Flash-0731')
+  assert.equal(tested.body.server.models[0].pinned, true)
+  requests.length = 0
+  await findExactClickable(tree, '保存并启用').props.onClick()
+  await flush()
+  const posted = requests.find(request => request.url.endsWith('/servers') && request.method === 'POST')
+  assert(posted, 'no POST /servers; requests: ' + requests.map(r => r.method + ' ' + r.url).join(', '))
+  const added = posted.body.servers[posted.body.servers.length - 1]
+  assert.equal(added.connection, 'direct')
+  assert.equal(added.models.length, 1, 'saved server must keep the typed model: ' + JSON.stringify(added.models))
+  assert.equal(added.models[0].id, 'DeepSeek-V4-Flash-0731')
+  assert.equal(added.models[0].pinned, true)
 })
 
 await check('apply() registers the right-sidebar GPU tab through betterSidebar', () => {
@@ -650,12 +751,61 @@ await check('history draws one util chart and one VRAM chart, one line per GPU',
   assert(moves.length === 2, 'util gap line should have 2 subpaths, got ' + moves.length)
 })
 
+await check('legend dots check/uncheck the GPU lines they belong to', async () => {
+  instances.clear()
+  const utilOf = (node) => collectNodes(node, (n) => n.type === 'svg' && n.props['aria-label'] === 'GPU 利用率')[0]
+  const strokesOf = (svg) => collectNodes(svg, (n) => n.type === 'path').map((p) => p.props.stroke)
+  const toggleFor = (node, label) => collectNodes(node, (n) => n.type === 'button'
+    && typeof n.props['aria-pressed'] === 'boolean'
+    && collectText(n).join(' ').includes(label))[0]
+
+  const onTree = await mount(React.createElement(Tab, { visible: true }))
+  assert(strokesOf(utilOf(onTree)).length === 6, 'every route starts checked (6 lines)')
+  const target = toggleFor(onTree, 'qwen4-gguf-192.168.1.124-8004 · GPU0')
+  assert(target, 'no check button for qwen4 GPU0')
+  assert(target.props['aria-pressed'] === true, 'the check button should start checked')
+  await target.props.onClick()
+  await flush()
+
+  const offTree = await mount(React.createElement(Tab, { visible: true }))
+  const offLines = strokesOf(utilOf(offTree))
+  assert(offLines.length === 5, 'unchecked route still drawn: got ' + offLines.length + ' lines')
+  assert(!offLines.includes('#84cc16'), 'unchecked route kept its colour in the chart')
+  assert(toggleFor(offTree, 'qwen4-gguf-192.168.1.124-8004 · GPU0').props['aria-pressed'] === false,
+    'the check button did not flip to unchecked')
+
+  await toggleFor(offTree, 'qwen4-gguf-192.168.1.124-8004 · GPU0').props.onClick()
+  await flush()
+  const backTree = await mount(React.createElement(Tab, { visible: true }))
+  assert(strokesOf(utilOf(backTree)).length === 6, 're-checking the route should draw it again')
+})
+
+await check('unchecking every route replaces the charts with a hint', async () => {
+  instances.clear()
+  let tree = await mount(React.createElement(Tab, { visible: true }))
+  for (let guard = 0; guard < 20; guard += 1) {
+    const buttons = collectNodes(tree, (n) => n.type === 'button' && typeof n.props['aria-pressed'] === 'boolean')
+    const stillOn = buttons.find((button) => button.props['aria-pressed'] === true)
+    if (!stillOn) break
+    await stillOn.props.onClick()
+    await flush()
+    tree = await mount(React.createElement(Tab, { visible: true }))
+  }
+  const text = collectText(tree).join(' ')
+  assert(text.includes('没有勾选的条目'), 'nothing-checked hint missing: ' + text.slice(0, 500))
+  assert(!collectNodes(tree, (n) => n.type === 'svg' && n.props['aria-label'] === 'GPU 利用率').length,
+    'charts must disappear when no route is checked')
+  instances.clear()
+})
+
 await check('sidebar tab skips polling while hidden', async () => {
   instances.clear()
   requests.length = 0
   const hiddenTree = await mount(React.createElement(Tab, { visible: false }))
   assert(hiddenTree, 'hidden tab render returned nothing')
   assert(!requests.some(request => request.url.endsWith('/gpu-state')), 'hidden tab still polled /gpu-state')
+  assert(!requests.some(request => request.url.endsWith('/state')), 'hidden tab still polled /state')
+  assert(!requests.some(request => request.url.includes('/response-history')), 'hidden tab still polled /response-history')
 })
 
 await check('refresh status button posts /probe', async () => {
@@ -685,6 +835,94 @@ await check('offline health renders the offline banner and missing-model marker'
   assert(text.includes('user@192.168.1.124'), 'identity must persist when offline: ' + text.slice(0, 300))
   assert(text.includes('未检测到'), 'missing-model marker absent: ' + text.slice(0, 300))
   assert(text.includes('0/2 台在线 · 0 个模型可调用'), 'offline summary missing: ' + text.slice(0, 300))
+})
+
+await check('status page no longer renders the response-probe section', async () => {
+  instances.clear()
+  tree = await mount(React.createElement(Section, {}))
+  const text = pageText()
+  assert(!text.includes('响应探测'), 'the probe section must move out of Settings: ' + text.slice(0, 600))
+  assert(collectExactClickables(tree, '探测一次').length === 0, 'Settings still offers 探测一次')
+})
+
+await check('sidebar monitoring page renders the response-probe trend below the VRAM chart', async () => {
+  instances.clear()
+  requests.length = 0
+  tree = await mount(React.createElement(Tab, { visible: true }))
+  const text = pageText()
+  assert(text.includes('响应探测'), 'probe section title missing: ' + text.slice(0, 400))
+  assert(text.includes('首字节 380 ms · 总耗时 800 ms'), 'latest sample line missing: ' + text.slice(0, 600))
+  assert(collectExactClickables(tree, '探测一次').length === 1,
+    'only the direct server may offer 探测一次, got ' + collectExactClickables(tree, '探测一次').length)
+  assert(requests.some(request => request.url.includes('/response-history?window=30m')),
+    'no /response-history poll; requests: ' + requests.map(r => r.url).join(', '))
+  const charts = collectNodes(tree, (node) => node.type === 'svg' && node.props['aria-label'] === '响应延迟')
+  assert(charts.length === 1, 'expected 1 latency chart, got ' + charts.length)
+  const strokes = collectNodes(charts[0], (node) => node.type === 'path').map((path) => path.props.stroke)
+  assert(strokes.includes('#f59e0b') && strokes.includes('#3b82f6'),
+    'first-byte/total lines missing: ' + strokes.join(','))
+  // The 429 sample has no latency: it must show as a red dot, not interrupt a line.
+  assert(collectNodes(charts[0], (node) => node.type === 'circle').length === 1,
+    'the 429 sample must be exactly one red dot')
+  // The probe block must follow the GPU history block, i.e. sit below the VRAM chart.
+  const ordered = collectNodes(tree, () => true)
+  const vram = ordered.findIndex((node) => node.type === 'svg' && node.props['aria-label'] === '显存占用')
+  const probe = ordered.findIndex((node) => node.type === 'svg' && node.props['aria-label'] === '响应延迟')
+  assert(vram >= 0 && probe > vram, 'probe chart must render below the VRAM chart')
+})
+
+await check('direct-only deployment still renders the response-probe cards', async () => {
+  instances.clear()
+  requests.length = 0
+  emptyGpuSnapshot = true
+  try {
+    const directTree = await mount(React.createElement(Tab, { visible: true }))
+    const text = collectText(directTree).join(' ')
+    assert(!text.includes('负载历史'), 'GPU history must be absent without SSH routes: ' + text.slice(0, 400))
+    const charts = collectNodes(directTree, (node) => node.type === 'svg' && node.props['aria-label'] === '响应延迟')
+    assert(charts.length === 1, 'probe chart missing in a direct-only dashboard, got ' + charts.length)
+    assert(text.includes('首字节 380 ms · 总耗时 800 ms'), 'probe latest sample line missing: ' + text.slice(0, 600))
+  } finally {
+    emptyGpuSnapshot = false
+  }
+})
+
+await check('probe now posts /response-probe with the server id', async () => {
+  const button = findExactClickable(tree, '探测一次')
+  requests.length = 0
+  await button.props.onClick()
+  await flush()
+  const posted = requests.find(request => request.url.endsWith('/response-probe') && request.method === 'POST')
+  assert(posted, 'no POST /response-probe; requests: ' + requests.map(r => r.method + ' ' + r.url).join(', '))
+  assert(posted.body?.id === 'demo', 'probe body ' + JSON.stringify(posted.body))
+})
+
+await check('a failing probe is reported as endpoint busy', async () => {
+  const saved = responsePoints
+  responsePoints = [
+    { t: Date.now() - 60000, ttft: null, ms: 20000, ok: false, status: 429 },
+    { t: Date.now() - 1000, ttft: null, ms: null, ok: false, status: 429 },
+  ]
+  instances.clear()
+  tree = await mount(React.createElement(Tab, { visible: true }))
+  const text = pageText()
+  assert(text.includes('端点繁忙（HTTP 429）'), 'busy line missing: ' + text.slice(0, 600))
+  responsePoints = saved
+})
+
+await check('latency window buttons re-query the host', async () => {
+  instances.clear()
+  tree = await mount(React.createElement(Tab, { visible: true }))
+  // The GPU history also has 10m/30m/1h/2h buttons: target the probe's own set.
+  const windowButtons = collectNodes(tree, (node) => node.type === 'button'
+    && node.props['aria-label'] === '响应探测 10m')
+  assert(windowButtons.length === 1, 'expected one probe 10m button, got ' + windowButtons.length)
+  requests.length = 0
+  await windowButtons[0].props.onClick()
+  await flush()
+  tree = await mount(React.createElement(Tab, { visible: true }))
+  assert(requests.some(request => request.url.includes('/response-history?window=10m')),
+    'window switch did not re-query; requests: ' + requests.map(r => r.url).join(', '))
 })
 
 await check('host API was reached through the plugin prefix', () => {

@@ -34,8 +34,8 @@ export const inject = ['llm', 'webServer']
 
 const ROUTE_PREFIX = '/dsh-remote-model/api'
 const PROVIDER_PREFIX = 'remote-'
-const USER_AGENT = 'dsh-remote-model/0.4.3'
-const BUILD = '0.4.3+0'
+const USER_AGENT = 'dsh-remote-model/0.4.6'
+const BUILD = '0.4.6+0'
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 
 // Thinking level picker → budget_tokens. The wire protocol (vLLM's Anthropic
@@ -186,6 +186,9 @@ function normalizeModel(raw, index) {
     contextWindow: Number.isFinite(contextWindow) && contextWindow > 0 ? Math.round(contextWindow) : 131072,
     maxTokens: Number.isFinite(maxTokens) && maxTokens > 0 ? Math.round(maxTokens) : 32768,
     tokensPerSec: Number.isFinite(tokensPerSec) && tokensPerSec > 0 ? Math.round(tokensPerSec * 10) / 10 : 0,
+    // A pinned id is hand-set and authoritative: probes and /models/sync never
+    // rewrite it, and it is not held against an endpoint that rotates /models.
+    pinned: raw?.pinned === true,
   }
 }
 
@@ -429,7 +432,11 @@ function setHealth(id, patch) {
 function mismatchOf(server, served) {
   const list = Array.isArray(served) ? served : []
   if (list.length === 0) return null
-  const configured = server.models.map(model => model.id)
+  // Pinned ids are hand-set, so an endpoint that never lists them (or rotates
+  // its list) is not evidence that they are wrong. Compare only the automatic
+  // entries; if there are none, there is nothing to compare.
+  const configured = server.models.filter(model => model.pinned !== true).map(model => model.id)
+  if (configured.length === 0) return null
   const missing = configured.filter(id => !list.includes(id))
   const extra = list.filter(id => !configured.includes(id))
   return missing.length === 0 && extra.length === 0 ? null : { missing, extra }
@@ -476,13 +483,16 @@ function saveWarnings(servers) {
  */
 async function reconcileModelId(server, served) {
   if (!Array.isArray(served) || served.length === 0) return null
+  // Pinned models are the user's answer to a rotating /models list: leave them
+  // alone. Only the automatic entries can be reinterpreted as a stale name.
   const configured = server.models.map(model => model.id)
-  const missing = configured.filter(id => !served.includes(id))
+  const automatic = server.models.filter(model => model.pinned !== true).map(model => model.id)
+  const missing = automatic.filter(id => !served.includes(id))
   const extra = served.filter(id => !configured.includes(id))
   if (missing.length !== 1 || extra.length !== 1) return null
   const from = missing[0]
   const to = extra[0]
-  const models = server.models.map(model => (model.id === from ? { ...model, id: to } : { ...model }))
+  const models = server.models.map(model => (model.id === from && model.pinned !== true ? { ...model, id: to } : { ...model }))
   const next = { ...server, models }
   store.servers = store.servers.map(candidate => (candidate.id === server.id ? next : candidate))
   server.models = models
@@ -510,12 +520,14 @@ function planModelSync(server, served, meta) {
     return Number.isFinite(limit) && limit > 0 ? Math.round(limit) : 0
   }
   const configuredIds = server.models.map(model => model.id)
+  const pinnedPresent = server.models.some(model => model.pinned === true)
   const unclaimed = served.filter(id => !configuredIds.includes(id))
   let cursor = 0
   const models = server.models.map(model => {
     const limit = factsFor(model.id)
     const contextWindow = limit > 0 ? limit : model.contextWindow
     const maxTokens = limit > 0 ? limit : model.maxTokens
+    if (model.pinned === true) return { ...model, contextWindow, maxTokens }
     if (served.includes(model.id)) return { ...model, contextWindow, maxTokens }
     const replacement = unclaimed[cursor]
     if (replacement === undefined) return { ...model, contextWindow, maxTokens }
@@ -528,16 +540,20 @@ function planModelSync(server, served, meta) {
       maxTokens: nextLimit > 0 ? nextLimit : maxTokens,
     }
   })
-  for (const id of served) {
-    if (models.some(model => model.id === id)) continue
-    const limit = factsFor(id)
-    models.push({
-      id,
-      name: id,
-      contextWindow: limit > 0 ? limit : 131072,
-      maxTokens: limit > 0 ? limit : 32768,
-      tokensPerSec: 0,
-    })
+  // A pinned server's /models list may rotate: importing every extra id would
+  // grow the list on each sync, so only automatic lists get new entries.
+  if (!pinnedPresent) {
+    for (const id of served) {
+      if (models.some(model => model.id === id)) continue
+      const limit = factsFor(id)
+      models.push({
+        id,
+        name: id,
+        contextWindow: limit > 0 ? limit : 131072,
+        maxTokens: limit > 0 ? limit : 32768,
+        tokensPerSec: 0,
+      })
+    }
   }
   const changes = []
   server.models.forEach((model, index) => {
@@ -674,6 +690,132 @@ function startProber(intervalMs) {
 
 function stopProber() {
   if (probeTimer !== null) { clearInterval(probeTimer); probeTimer = null }
+}
+
+/* ------------------------------------- direct endpoint response probes */
+
+/**
+ * `/v1/models` cannot measure load: the list is cheap and a gateway may answer
+ * it from cache while the model queue is saturated. So for `direct` servers we
+ * send one real, tiny generation every minute (`max_tokens: 1`, streamed) and
+ * keep what a user would feel: time to the first SSE event (acceptance and
+ * queueing) and time until the stream closes (acceptance + prefill + one
+ * token). SSH servers are not probed here — they already report GPU load
+ * through nvidia-smi.
+ *
+ * Cost: one request per server per minute, each producing one output token.
+ */
+const RESPONSE_PROBE_INTERVAL_MS = 60000
+const RESPONSE_PROBE_TIMEOUT_MS = 30000
+const RESPONSE_HISTORY_MAX_POINTS = 1440
+const RESPONSE_HISTORY_WINDOWS = { '10m': 600000, '30m': 1800000, '1h': 3600000, '2h': 7200000 }
+
+/** serverId -> newest-last [{ t, ttft, ms, ok, status, error? }]. */
+const responseHistory = new Map()
+const responseProbing = new Map()
+let responseTimer = null
+let responseFirstTimer = null
+
+function recordResponse(serverId, point) {
+  const points = responseHistory.get(serverId) ?? []
+  points.push(point)
+  while (points.length > RESPONSE_HISTORY_MAX_POINTS) points.shift()
+  responseHistory.set(serverId, points)
+  return point
+}
+
+function responseSeries(serverId, since) {
+  return (responseHistory.get(serverId) ?? []).filter(point => point.t >= since)
+}
+
+/**
+ * One streamed `max_tokens: 1` /messages request. The result never throws: a
+ * failed probe is a data point (HTTP 429/503 means "busy", a timeout means
+ * "stalled"), which is exactly what the trend chart needs to show.
+ */
+async function probeResponse(server) {
+  if (server.enabled === false || server.connection !== 'direct') return null
+  if (responseProbing.has(server.id)) return responseProbing.get(server.id)
+  const run = (async () => {
+    const started = Date.now()
+    try {
+      const baseURL = String(server.remoteBaseURL ?? '').replace(/\/+$/, '')
+      if (!/^https?:\/\//i.test(baseURL)) throw new Error('Base URL 无效')
+      const model = server.models[0]?.id
+      if (typeof model !== 'string' || model === '') throw new Error('没有可用的模型 ID')
+      const response = await fetch(baseURL + '/messages', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-api-key': server.apiKey || 'local',
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: 1,
+          stream: true,
+          messages: [{ role: 'user', content: 'ping' }],
+        }),
+        signal: AbortSignal.timeout(RESPONSE_PROBE_TIMEOUT_MS),
+      })
+      if (!response.ok) {
+        try { await response.body?.cancel?.() } catch { /* body already gone */ }
+        return recordResponse(server.id, {
+          t: Date.now(), ttft: null, ms: Date.now() - started, ok: false, status: response.status,
+        })
+      }
+      let ttft = null
+      if (response.body) {
+        const reader = response.body.getReader()
+        const decoder = new TextDecoder()
+        let seen = ''
+        try {
+          while (ttft === null) {
+            const { value, done } = await reader.read()
+            if (done) break
+            seen += decoder.decode(value, { stream: true })
+            // The first SSE frame lands when the endpoint accepted the request,
+            // before the token is generated: that is the queueing signal.
+            if (seen.includes('data:')) ttft = Date.now() - started
+          }
+        } finally {
+          try { await reader.cancel() } catch { /* already closed */ }
+        }
+      }
+      return recordResponse(server.id, {
+        t: Date.now(), ttft, ms: Date.now() - started, ok: true, status: response.status,
+      })
+    } catch (error) {
+      return recordResponse(server.id, {
+        t: Date.now(), ttft: null, ms: Date.now() - started, ok: false, status: 0,
+        error: error?.message ?? String(error),
+      })
+    }
+  })().finally(() => responseProbing.delete(server.id))
+  responseProbing.set(server.id, run)
+  return run
+}
+
+function startResponseProber(intervalMs) {
+  stopResponseProber()
+  // 0 disables background sampling; the manual button still works.
+  if (intervalMs === 0) return
+  const ms = Number.isFinite(intervalMs) && intervalMs >= 5000 ? intervalMs : RESPONSE_PROBE_INTERVAL_MS
+  const tick = () => {
+    for (const server of store.servers) {
+      if (server.enabled === false || server.connection !== 'direct') continue
+      probeResponse(server).catch(() => {})
+    }
+  }
+  responseFirstTimer = setTimeout(tick, 3000)
+  if (typeof responseFirstTimer.unref === 'function') responseFirstTimer.unref()
+  responseTimer = setInterval(tick, ms)
+  if (typeof responseTimer.unref === 'function') responseTimer.unref()
+}
+
+function stopResponseProber() {
+  if (responseFirstTimer !== null) { clearTimeout(responseFirstTimer); responseFirstTimer = null }
+  if (responseTimer !== null) { clearInterval(responseTimer); responseTimer = null }
 }
 
 /* ------------------------------------------- successful connection history */
@@ -2317,12 +2459,45 @@ async function readJson(req) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'))
 }
 
+/**
+ * One tiny POST /messages: the only way to prove a hand-set model id really is
+ * callable, because an endpoint may rotate /models or not list the id at all.
+ */
+async function testModelCall(baseURL, server, modelId) {
+  const started = Date.now()
+  try {
+    const response = await fetch(baseURL + '/messages', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': server.apiKey || 'local',
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({ model: modelId, max_tokens: 8, messages: [{ role: 'user', content: 'ping' }] }),
+      signal: AbortSignal.timeout(30000),
+    })
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '')
+      return {
+        ok: false,
+        error: 'HTTP ' + response.status + (detail === '' ? '' : '：' + detail.slice(0, 300)),
+        latencyMs: Date.now() - started,
+      }
+    }
+    // Do not read the body: an SSE endpoint may keep the stream open, and the
+    // status code alone is what this probe needs.
+    try { await response.body?.cancel() } catch { /* ignore */ }
+    return { ok: true, latencyMs: Date.now() - started }
+  } catch (error) {
+    return { ok: false, error: error?.message ?? String(error), latencyMs: Date.now() - started }
+  }
+}
+
 async function testConnection(server, passwordOverride) {
   const started = Date.now()
   let password = passwordOverride
   if (typeof password !== 'string' || password === '') password = await getPassword(server.id)
   let baseURL
-  let probe = null
   if (server.connection === 'ssh') {
     if (password === '') return { ok: false, error: '还没有保存 SSH 密码' }
     const original = password
@@ -2337,22 +2512,50 @@ async function testConnection(server, passwordOverride) {
     if (!/^https?:\/\//i.test(server.remoteBaseURL)) return { ok: false, error: 'Base URL 无效' }
     baseURL = server.remoteBaseURL.replace(/\/+$/, '')
   }
+  const pinnedModel = server.models.find(model => model.pinned === true && model.id.trim() !== '')
+  let models = []
+  let listError = null
   try {
     const response = await fetch(baseURL + '/models', {
       headers: { 'x-api-key': server.apiKey || 'local', 'anthropic-version': '2023-06-01' },
       signal: AbortSignal.timeout(15000),
     })
     if (!response.ok) {
-      return { ok: false, error: '模型端点返回 HTTP ' + response.status, latencyMs: Date.now() - started }
+      listError = '模型端点返回 HTTP ' + response.status
+    } else {
+      const payload = await response.json().catch(() => null)
+      models = Array.isArray(payload?.data) ? payload.data.map(item => String(item?.id ?? '')).filter(Boolean) : []
+      recordHistory(server, models)
     }
-    const payload = await response.json().catch(() => null)
-    const models = Array.isArray(payload?.data) ? payload.data.map(item => String(item?.id ?? '')).filter(Boolean) : []
-    probe = models
-    recordHistory(server, models)
-    return { ok: true, models, baseURL, latencyMs: Date.now() - started }
   } catch (error) {
-    return { ok: false, error: '读取 ' + baseURL + '/models 失败：' + (error?.message ?? error), latencyMs: Date.now() - started }
+    listError = '读取 ' + baseURL + '/models 失败：' + (error?.message ?? error)
   }
+  // A pinned id is verified by actually calling it; /models is advisory then.
+  if (pinnedModel !== undefined) {
+    const call = await testModelCall(baseURL, server, pinnedModel.id)
+    if (!call.ok) {
+      return {
+        ok: false,
+        models,
+        baseURL,
+        model: pinnedModel.id,
+        checkedModel: true,
+        error: '模型「' + pinnedModel.id + '」调用失败：' + call.error,
+        latencyMs: Date.now() - started,
+      }
+    }
+    return {
+      ok: true,
+      models,
+      baseURL,
+      model: pinnedModel.id,
+      checkedModel: true,
+      callable: true,
+      latencyMs: Date.now() - started,
+    }
+  }
+  if (listError !== null) return { ok: false, error: listError, latencyMs: Date.now() - started }
+  return { ok: true, models, baseURL, latencyMs: Date.now() - started }
 }
 
 /**
@@ -2477,6 +2680,34 @@ async function handle(req, res) {
     if (req.method === 'POST' && route === '/gpu-refresh') {
       pollGpuAll().catch((e) => gpuLogLine('manual refresh failed: ' + (e?.message ?? e)))
       return sendJson(res, 202, { ok: true, queued: true })
+    }
+    if (req.method === 'GET' && route === '/response-history') {
+      const requested = url.searchParams.get('window') ?? '30m'
+      // Echo the window actually applied, so a typo cannot make the client's
+      // chart axis claim a range the host never filtered for.
+      const windowKey = Object.prototype.hasOwnProperty.call(RESPONSE_HISTORY_WINDOWS, requested)
+        ? requested : '30m'
+      const spanMs = RESPONSE_HISTORY_WINDOWS[windowKey]
+      const since = Date.now() - spanMs
+      const series = store.servers
+        .filter(server => server.connection === 'direct')
+        .map(server => ({
+          id: server.id,
+          label: serverName(server),
+          points: responseSeries(server.id, since),
+        }))
+      return sendJson(res, 200, { ok: true, window: windowKey, intervalMs: RESPONSE_PROBE_INTERVAL_MS, series })
+    }
+    if (req.method === 'POST' && route === '/response-probe') {
+      const body = await readJson(req)
+      const id = typeof body?.id === 'string' ? body.id : ''
+      const server = findServer(id)
+      if (server === undefined) return sendJson(res, 404, { ok: false, error: '服务器不存在' })
+      if (server.connection !== 'direct') {
+        return sendJson(res, 400, { ok: false, error: '只有 HTTP 直连服务器需要响应探测（SSH 服务器看 GPU 监控）' })
+      }
+      const point = await probeResponse(server)
+      return sendJson(res, 200, { ok: point !== null && point.ok, point, health: healthView(server.id) })
     }
     if (req.method === 'POST' && route === '/client-log') {
       const body = await readJson(req)
@@ -2759,6 +2990,7 @@ export function apply(ctx, config) {
         }
       }
       startProber(overrides.probeIntervalMs)
+      startResponseProber(overrides.responseProbeIntervalMs)
       const firstProbe = setTimeout(() => { probeAll(false).catch(() => {}) }, 3000)
       if (typeof firstProbe.unref === 'function') firstProbe.unref()
     })
@@ -2784,6 +3016,7 @@ export function apply(ctx, config) {
 
   const dispose = () => {
     stopProber()
+    stopResponseProber()
     stopGpuLoop()
     closeAllTunnels()
     ctxRef = null

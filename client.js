@@ -115,8 +115,22 @@ window.__ModuleLoader__.load({
         tunnelConnect: '连接隧道',
         tunnelClose: '断开隧道',
         testOk: '连接成功，{{count}} 个模型：{{models}}（{{ms}}ms）',
+        testCheckedModel: '连接成功，「{{model}}」调用通过（{{ms}}ms）',
+        testCheckedModelList: '连接成功，「{{model}}」调用通过（{{ms}}ms）；/v1/models 本次返回：{{models}}',
         testNoModels: '连接成功，但没有读到模型列表（{{ms}}ms）',
         testFailed: '失败：{{message}}',
+        modelNameLabel: '模型名称（可选）',
+        modelNameHint: '手填即锁定模型 ID：端点 /v1/models 轮换时不会被自动改名。留空则自动导入端点列出的全部模型。',
+        modelNamePlaceholder: '例如 DeepSeek-V4-Flash-0731',
+        modelNameLocked: '已锁定',
+        modelNameLockedHint: '该模型 ID 为手动锁定，不按 /v1/models 自动改名',
+        modelNameButton: '模型名称…',
+        modelNameDialogTitle: '设置模型名称',
+        modelNameDialogHint: '保存后这台服务器只保留该模型并锁定模型 ID；探测不会再按 /v1/models 改写它。',
+        modelNameDialogEmpty: '模型名称不能为空',
+        modelNameSave: '保存模型名称',
+        modelNameSaved: '已锁定模型名称「{{model}}」',
+        modelNameFailed: '保存模型名称失败：{{message}}',
         logTitle: '最近日志',
         logEmpty: '暂无日志',
         footer: '配置保存在 ~/.dsh-remote-model，密码 AES-256-GCM 加密；模型请到「设置 → 模型」里选择。',
@@ -209,6 +223,20 @@ window.__ModuleLoader__.load({
         gpuUtilChart: 'GPU 利用率',
         gpuVramChart: '显存占用',
         gpuHistoryEmpty: '历史数据积累中…（5 秒采样，最多保留 2 小时）',
+        gpuHistoryNone: '没有勾选的条目：点击上方圆点勾选要显示的 GPU 曲线',
+        gpuLegendToggle: '点击勾选/取消此曲线',
+        probeTitle: '响应探测',
+        probeRun: '探测一次',
+        probeRunning: '探测中…',
+        probeHint: '每 60 秒发一次 max_tokens=1 的真实请求（约 1 个输出 token/次），测量排队与首字节延迟；这不是 GPU/显存指标。',
+        probeEmpty: '暂无探测数据：等下一轮自动采样，或点「探测一次」。',
+        probeLastOk: '首字节 {{ttft}} · 总耗时 {{ms}}',
+        probeLastBusy: '端点繁忙（HTTP {{status}}）',
+        probeLastHttp: '失败（HTTP {{status}}）',
+        probeLastError: '失败：{{message}}',
+        probeFailedShort: '探测失败',
+        probeLegend: '黄线首字节 · 蓝线总耗时 · 红点为失败',
+        probeChart: '响应延迟',
       },
       en: {
         nav: 'Remote models',
@@ -286,8 +314,22 @@ window.__ModuleLoader__.load({
         tunnelConnect: 'Connect tunnel',
         tunnelClose: 'Close tunnel',
         testOk: 'Connected; {{count}} model(s): {{models}} ({{ms}}ms)',
+        testCheckedModel: 'Connected; "{{model}}" answered ({{ms}}ms)',
+        testCheckedModelList: 'Connected; "{{model}}" answered ({{ms}}ms); /v1/models returned: {{models}}',
         testNoModels: 'Connected, but the model list was empty ({{ms}}ms)',
         testFailed: 'Failed: {{message}}',
+        modelNameLabel: 'Model name (optional)',
+        modelNameHint: 'Pin the model id: probes never rewrite it when /v1/models rotates. Leave blank to import every model the endpoint lists.',
+        modelNamePlaceholder: 'e.g. DeepSeek-V4-Flash-0731',
+        modelNameLocked: 'pinned',
+        modelNameLockedHint: 'This model id is pinned and never rewritten from /v1/models',
+        modelNameButton: 'Model name…',
+        modelNameDialogTitle: 'Set model name',
+        modelNameDialogHint: 'Saving keeps only this model on the server and pins its id; probes will not rewrite it from /v1/models.',
+        modelNameDialogEmpty: 'Model name must not be empty',
+        modelNameSave: 'Save model name',
+        modelNameSaved: 'Pinned model name "{{model}}"',
+        modelNameFailed: 'Could not save model name: {{message}}',
         logTitle: 'Recent log',
         logEmpty: 'No log entries',
         footer: 'Configuration lives in ~/.dsh-remote-model; passwords are AES-256-GCM encrypted. Pick the model under Settings → Models.',
@@ -380,6 +422,20 @@ window.__ModuleLoader__.load({
         gpuUtilChart: 'GPU util',
         gpuVramChart: 'VRAM usage',
         gpuHistoryEmpty: 'accumulating history… (5 s samples, up to 2 h kept)',
+        gpuHistoryNone: 'no entries checked: click the dots above to show a GPU line',
+        gpuLegendToggle: 'check or uncheck this line',
+        probeTitle: 'Response probe',
+        probeRun: 'Probe now',
+        probeRunning: 'Probing…',
+        probeHint: 'One real max_tokens=1 request per 60 s (≈1 output token each) measures queueing and first-byte latency; this is not a GPU/VRAM metric.',
+        probeEmpty: 'No samples yet: wait for the next automatic probe, or click "Probe now".',
+        probeLastOk: 'first byte {{ttft}} · total {{ms}}',
+        probeLastBusy: 'endpoint busy (HTTP {{status}})',
+        probeLastHttp: 'failed (HTTP {{status}})',
+        probeLastError: 'failed: {{message}}',
+        probeFailedShort: 'probe failed',
+        probeLegend: 'amber = first byte · blue = total · red dot = failure',
+        probeChart: 'Response latency',
       },
     }
 
@@ -736,11 +792,20 @@ window.__ModuleLoader__.load({
       if (configured.length === 0 && extra.length === 0) return null
       return h('div', { style: { ...styles.row, marginTop: 8 } },
         configured.map(model => {
-          const ok = remote.has(model.id)
-          return h('span', { key: model.id, style: styles.modelChip, title: ok ? model.id : t('modelMissing') },
+          const pinned = model.pinned === true
+          const detected = remote.has(model.id)
+          // A pinned id is never "missing": the endpoint may rotate or hide it,
+          // which says nothing about the id being callable.
+          const ok = pinned ? entry.state === 'online' : detected
+          const title = pinned
+            ? t('modelNameLockedHint')
+            : detected ? model.id : t('modelMissing')
+          return h('span', { key: model.id, style: styles.modelChip, title },
             h('span', { style: { ...styles.modelDot, background: ok ? COLORS.ok : COLORS.secondary } }),
             modelDisplayName(server, model.id),
-            ok ? '' : '（' + t('modelMissing') + '）')
+            pinned
+              ? '（' + t('modelNameLocked') + '）'
+              : detected ? '' : '（' + t('modelMissing') + '）')
         }),
         extra.length > 0
           ? h('span', { style: { ...styles.modelChip, color: COLORS.secondary }, title: extra.join(', ') },
@@ -844,9 +909,12 @@ window.__ModuleLoader__.load({
     function useModelSync(server, entry, onSynced) {
       const [busy, setBusy] = React.useState(false)
       const [note, setNote] = React.useState('')
-      const configured = (server.models ?? []).map(model => model.id).filter(id => id !== '')
+      const configured = (server.models ?? [])
+        .filter(model => model.pinned !== true)
+        .map(model => model.id)
+        .filter(id => id !== '')
       const served = Array.isArray(entry?.models) ? entry.models : []
-      const ready = entry?.state === 'online' && served.length > 0
+      const ready = entry?.state === 'online' && served.length > 0 && configured.length > 0
       const missing = ready ? configured.filter(id => !served.includes(id)) : []
       const extra = ready ? served.filter(id => !configured.includes(id)) : []
       const sync = async () => {
@@ -919,18 +987,223 @@ window.__ModuleLoader__.load({
           : null)
     }
 
+    /* --------------------------- direct endpoint response probes */
+
+    // GET /response-history?window=<10m|30m|1h|2h> is polled every 30 s; POST
+    // /response-probe { id } runs one probe on demand. Host cost: one
+    // max_tokens=1 request per direct server per minute.
+    const RESPONSE_POLL_MS = 30000
+    const RESPONSE_HISTORY_WINDOWS = { '10m': 600000, '30m': 1800000, '1h': 3600000, '2h': 7200000 }
+    const PROBE_FIRST_BYTE_COLOR = '#f59e0b'
+    const PROBE_TOTAL_COLOR = '#3b82f6'
+
+    const fmtLatency = (ms) => {
+      if (ms === null || ms === undefined) return '—'
+      return ms >= 1000 ? (ms / 1000).toFixed(2) + ' s' : Math.round(ms) + ' ms'
+    }
+
+    /**
+     * Latency trend for one direct server. Amber = time to the first SSE frame
+     * (queueing at the endpoint), blue = the whole one-token request. Failed
+     * probes are red dots on the baseline so a 429/503 burst stays visible
+     * even though it has no latency value. Unlike the GPU charts (fixed 0-100 %)
+     * the y axis auto-scales to a coarse ceiling.
+     */
+    function ResponseTrendChart(props) {
+      const W = 340
+      const H = 120
+      const PAD_L = 38
+      const PAD_R = 8
+      const PAD_T = 10
+      const PAD_B = 22
+      const plotW = W - PAD_L - PAD_R
+      const plotH = H - PAD_T - PAD_B
+      const points = props.points || []
+      const windowMs = props.windowMs
+      const now = props.now
+      const t0 = now - windowMs
+      const peak = points.reduce((max, p) => Math.max(max, p.ok === false ? 0 : Math.max(p.ttft ?? 0, p.ms ?? 0)), 0)
+      const ceil = peak <= 200 ? 200
+        : peak <= 500 ? 500
+          : peak <= 1000 ? 1000
+            : peak <= 2000 ? 2000
+              : peak <= 5000 ? 5000
+                : Math.ceil(peak / 1000) * 1000
+      const x = (ts) => PAD_L + Math.min(1, Math.max(0, (ts - t0) / windowMs)) * plotW
+      const y = (value) => PAD_T + (1 - Math.min(ceil, Math.max(0, value)) / ceil) * plotH
+      const fmtHM = (ts) => {
+        try { return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) } catch { return '' }
+      }
+      const gridLabel = (value) => (value >= 1000
+        ? (value / 1000).toFixed(value % 1000 === 0 ? 0 : 1) + 's'
+        : Math.round(value) + 'ms')
+      // A failed probe breaks the line instead of dropping it to zero: a 30 s
+      // timeout must not look like a 30 s latency sample.
+      const linePath = (field) => {
+        let d = ''
+        let pen = false
+        for (const point of points) {
+          const value = point.ok === false ? null : point[field]
+          if (value === null || value === undefined) { pen = false; continue }
+          d += (pen ? 'L' : 'M') + x(point.t).toFixed(1) + ' ' + y(value).toFixed(1)
+          pen = true
+        }
+        return d
+      }
+
+      return h('svg', {
+        viewBox: '0 0 ' + W + ' ' + H,
+        style: { width: '100%', height: 'auto', display: 'block', marginTop: 6 },
+        role: 'img',
+        'aria-label': props.label || t('probeChart'),
+      },
+        [0, 0.5, 1].map((fraction) => h('g', { key: 'g' + fraction },
+          h('line', {
+            x1: PAD_L, y1: y(ceil * fraction), x2: W - PAD_R, y2: y(ceil * fraction),
+            stroke: COLORS.border, strokeWidth: 1,
+          }),
+          h('text', {
+            x: PAD_L - 4, y: y(ceil * fraction), textAnchor: 'end', dominantBaseline: 'central',
+            fontSize: 9, fill: COLORS.secondary,
+          }, gridLabel(ceil * fraction)))),
+        h('text', { x: PAD_L, y: H - 6, fontSize: 9, fill: COLORS.secondary }, fmtHM(t0)),
+        h('text', { x: W / 2, y: H - 6, textAnchor: 'middle', fontSize: 9, fill: COLORS.secondary }, fmtHM(t0 + windowMs / 2)),
+        h('text', { x: W - PAD_R, y: H - 6, textAnchor: 'end', fontSize: 9, fill: COLORS.secondary }, fmtHM(now)),
+        h('path', {
+          d: linePath('ms'), fill: 'none', stroke: PROBE_TOTAL_COLOR,
+          strokeWidth: 1.6, strokeLinejoin: 'round', strokeLinecap: 'round',
+        }),
+        h('path', {
+          d: linePath('ttft'), fill: 'none', stroke: PROBE_FIRST_BYTE_COLOR,
+          strokeWidth: 1.6, strokeLinejoin: 'round', strokeLinecap: 'round',
+        }),
+        points.map((point, index) => (point.ok === false
+          ? h('circle', {
+            key: 'fail' + index, cx: x(point.t), cy: PAD_T + plotH,
+            r: 3, fill: COLORS.danger,
+          })
+          : null)))
+    }
+
+    /**
+     * Load signal for one direct (HTTP) server: real one-token probes, because
+     * /v1/models can answer from cache while the model queue is saturated.
+     * SSH servers skip this — their load already comes from nvidia-smi.
+     */
+    function DirectResponseSection({ server, visible = true }) {
+      const [windowKey, setWindowKey] = React.useState('30m')
+      const [points, setPoints] = React.useState(null)
+      const [now, setNow] = React.useState(Date.now())
+      const [busy, setBusy] = React.useState(false)
+      const [error, setError] = React.useState('')
+
+      const load = React.useCallback(() => fetch(API + '/response-history?window=' + windowKey)
+        .then((response) => response.json().catch(() => null))
+        .then((payload) => {
+          if (!payload || payload.ok !== true || !Array.isArray(payload.series)) return
+          const mine = payload.series.find((series) => series.id === server.id)
+          setPoints(mine ? mine.points : [])
+          setNow(Date.now())
+        })
+        .catch(() => {}), [windowKey, server.id])
+
+      React.useEffect(() => {
+        // The right sidebar keeps every tab mounted; polling a hidden tab would
+        // keep hitting the direct endpoint for a page nobody is looking at.
+        if (!visible) return undefined
+        load()
+        const timer = setInterval(load, RESPONSE_POLL_MS)
+        return () => clearInterval(timer)
+      }, [load, visible])
+
+      const probeNow = async () => {
+        setBusy(true)
+        setError('')
+        try {
+          const outcome = await request('/response-probe', {
+            method: 'POST',
+            body: JSON.stringify({ id: server.id }),
+          })
+          if (outcome.ok === false) throw new Error(outcome.error ?? t('probeFailedShort'))
+          await load()
+        } catch (probeError) {
+          setError(probeError.message ?? String(probeError))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const list = points ?? []
+      const last = list.length > 0 ? list[list.length - 1] : null
+      const lastTime = last ? new Date(last.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''
+      const lastDetail = last === null ? ''
+        : last.ok
+          ? t('probeLastOk', { ttft: fmtLatency(last.ttft), ms: fmtLatency(last.ms) })
+          : (last.status === 429 || last.status === 503)
+            ? t('probeLastBusy', { status: last.status })
+            : last.status > 0
+              ? t('probeLastHttp', { status: last.status })
+              : t('probeLastError', { message: last.error ?? '' })
+
+      return h('div', null,
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+          h('span', { style: { ...styles.sectionTitle, margin: 0 } }, t('probeTitle')),
+          h('span', { style: styles.chip }, serverDisplayName(server)),
+          h('button', { type: 'button', style: styles.button, disabled: busy, onClick: probeNow },
+            busy ? t('probeRunning') : t('probeRun')),
+          h('span', { style: { flex: 1 } }),
+          Object.keys(RESPONSE_HISTORY_WINDOWS).map((key) => h('button', {
+            key,
+            type: 'button',
+            'aria-label': t('probeTitle') + ' ' + key,
+            onClick: () => setWindowKey(key),
+            style: {
+              ...styles.button,
+              padding: '2px 8px',
+              fontSize: 11,
+              ...(windowKey === key ? { borderColor: COLORS.primary, color: COLORS.primary } : {}),
+            },
+          }, key))),
+        h('div', { style: { ...styles.hint, marginTop: 2 } }, t('probeHint')),
+        list.length === 0
+          ? h('div', { style: { ...styles.hint, marginTop: 4 } }, t('probeEmpty'))
+          : h('div', { style: { ...styles.hint, marginTop: 4 } },
+            h('span', { style: { color: last.ok ? COLORS.secondary : COLORS.danger } },
+              lastTime + ' · ' + lastDetail),
+            h('span', { style: { marginLeft: 10 } }, t('probeLegend'))),
+        error !== '' ? h('div', { style: { ...styles.hint, marginTop: 4, color: COLORS.danger } }, error) : null,
+        list.length >= 2
+          ? h(ResponseTrendChart, {
+            points: list,
+            now,
+            windowMs: RESPONSE_HISTORY_WINDOWS[windowKey],
+            label: t('probeChart'),
+          })
+          : null)
+    }
+
     /**
      * "Add model" tab: edits exactly one brand-new server. Existing servers are
      * never touched here — saving appends the tested draft to the saved list.
      */
     function NewServerForm({ servers, onSaved }) {
       const [draft, setDraft] = React.useState(() => toDraft({ ...emptyServer(), hasPassword: false }))
+      const [modelName, setModelName] = React.useState('')
       const [password, setPassword] = React.useState('')
       const [busy, setBusy] = React.useState('')
       const [result, setResult] = React.useState(null)
       const [error, setError] = React.useState('')
 
       const patch = (key, value) => setDraft(current => ({ ...current, [key]: value }))
+
+      // A hand-typed model name becomes the server's single pinned model: the
+      // endpoint's /v1/models list is then advisory, not authoritative.
+      const draftPayload = () => {
+        const payload = toPayload(draft)
+        const name = modelName.trim()
+        if (draft.connection !== 'direct' || name === '') return payload
+        return { ...payload, models: [{ id: name, name, pinned: true }] }
+      }
 
       const test = async () => {
         setBusy('test')
@@ -939,7 +1212,7 @@ window.__ModuleLoader__.load({
         try {
           const outcome = await request('/test', {
             method: 'POST',
-            body: JSON.stringify({ server: toPayload(draft), password: password === '' ? undefined : password }),
+            body: JSON.stringify({ server: draftPayload(), password: password === '' ? undefined : password }),
           })
           setResult(outcome)
         } catch (testError) {
@@ -954,7 +1227,7 @@ window.__ModuleLoader__.load({
         setResult(null)
         setError('')
         try {
-          let payload = toPayload(draft)
+          let payload = draftPayload()
           if (payload.models.every(model => model.id.trim() === '')) {
             // The new-server form has no model fields at all: always ask the
             // endpoint for its real model list on save, so the user never has to
@@ -977,6 +1250,7 @@ window.__ModuleLoader__.load({
             await request('/password', { method: 'POST', body: JSON.stringify({ id: draft.id, password }) })
           }
           setDraft(toDraft({ ...emptyServer(), hasPassword: false }))
+          setModelName('')
           setPassword('')
           setResult({
             ok: true,
@@ -1029,7 +1303,9 @@ window.__ModuleLoader__.load({
             h(Field, { label: t('baseUrlLabel'), hint: t('baseUrlHint') },
               h(TextInput, { value: draft.remoteBaseURL, placeholder: 'http://10.0.0.5:8001/v1', onChange: value => patch('remoteBaseURL', value) })),
             h(Field, { label: t('apiKeyLabel') },
-              h(TextInput, { value: draft.apiKey, placeholder: 'local', onChange: value => patch('apiKey', value) }))),
+              h(TextInput, { value: draft.apiKey, placeholder: 'local', onChange: value => patch('apiKey', value) })),
+            h(Field, { label: t('modelNameLabel'), hint: t('modelNameHint') },
+              h(TextInput, { value: modelName, placeholder: t('modelNamePlaceholder'), onChange: setModelName }))),
 
         h('div', { style: { ...styles.grid, marginTop: 10 } },
           h(Field, { label: t('thinkingLabel') },
@@ -1064,9 +1340,13 @@ window.__ModuleLoader__.load({
                   h(Notice, { key: 'warn-' + warningIndex, kind: 'warn' }, warning))))
               : result.ok
                 ? h(Notice, { kind: 'ok' },
-                  result.models && result.models.length > 0
-                    ? t('testOk', { count: result.models.length, models: result.models.join(', '), ms: result.latencyMs ?? 0 })
-                    : t('testNoModels', { ms: result.latencyMs ?? 0 }))
+                  result.checkedModel === true
+                    ? (result.models && result.models.length > 0
+                      ? t('testCheckedModelList', { model: result.model, models: result.models.join(', '), ms: result.latencyMs ?? 0 })
+                      : t('testCheckedModel', { model: result.model, ms: result.latencyMs ?? 0 }))
+                    : result.models && result.models.length > 0
+                      ? t('testOk', { count: result.models.length, models: result.models.join(', '), ms: result.latencyMs ?? 0 })
+                      : t('testNoModels', { ms: result.latencyMs ?? 0 }))
                 : h(Notice, { kind: 'error' }, t('testFailed', { message: result.error ?? '' })))
           : null,
         error !== '' ? h(Notice, { kind: 'error' }, error) : null,
@@ -1086,6 +1366,63 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Change one saved server's model id and pin it, so later probes cannot
+     * rewrite it. Saving keeps exactly one model: this is "lock this name", not
+     * a general model editor.
+     */
+    function ModelNameDialog({ servers, server, onClose, onSaved }) {
+      const models = Array.isArray(server.models) ? server.models : []
+      const current = models.find(model => model.pinned === true)?.id ?? models[0]?.id ?? ''
+      const [name, setName] = React.useState(current)
+      const [busy, setBusy] = React.useState(false)
+      const [error, setError] = React.useState('')
+
+      const save = async () => {
+        const trimmed = name.trim()
+        if (trimmed === '') { setError(t('modelNameDialogEmpty')); return }
+        setBusy(true)
+        setError('')
+        try {
+          const base = models.find(model => model.pinned === true) ?? models[0] ?? emptyModel()
+          const next = servers.map(candidate => {
+            if (candidate.id !== server.id) return toPayload(candidate)
+            return toPayload({ ...candidate, models: [{ ...base, id: trimmed, name: trimmed, pinned: true }] })
+          })
+          const outcome = await request('/servers', {
+            method: 'POST',
+            body: JSON.stringify({ servers: next }),
+          })
+          await onSaved({
+            text: t('modelNameSaved', { model: trimmed }),
+            warnings: Array.isArray(outcome?.warnings) ? outcome.warnings : [],
+          })
+        } catch (saveError) {
+          setError(t('modelNameFailed', { message: saveError.message ?? String(saveError) }))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      return h('div', {
+        style: styles.dialogBackdrop,
+        onClick: event => { if (event.target === event.currentTarget) onClose() },
+      },
+        h('div', { style: styles.dialog },
+          h('div', { style: styles.dialogHead },
+            h('span', { style: styles.dialogTitle }, t('modelNameDialogTitle')),
+            h('span', { style: { flex: 1 } }),
+            h('button', { style: styles.button, onClick: onClose }, '×')),
+          h('p', { style: { ...styles.hint, margin: '0 0 10px' } }, t('modelNameDialogHint')),
+          h(Field, { label: t('modelNameLabel'), hint: t('modelNameLockedHint') },
+            h(TextInput, { value: name, placeholder: t('modelNamePlaceholder'), onChange: setName })),
+          error !== '' ? h('div', { style: { marginTop: 10 } }, h(Notice, { kind: 'error' }, error)) : null,
+          h('div', { style: styles.dialogActions },
+            h('button', { style: styles.button, disabled: busy, onClick: onClose }, t('cancel')),
+            h('button', { style: styles.primaryButton, disabled: busy, onClick: save },
+              busy ? t('saving') : t('modelNameSave')))))
+    }
+
+    /**
      * Three-tab settings page:
      *   status   — read-only live picture of every remote server/model;
      *   existing — saved servers plus the recorded history, each one connectable;
@@ -1101,6 +1438,7 @@ window.__ModuleLoader__.load({
       const [history, setHistory] = React.useState([])
       const [refreshing, setRefreshing] = React.useState(false)
       const [busyId, setBusyId] = React.useState('')
+      const [modelEditorId, setModelEditorId] = React.useState('')
       const [historyBusy, setHistoryBusy] = React.useState('')
       const [error, setError] = React.useState('')
       const [message, setMessage] = React.useState('')
@@ -1336,6 +1674,11 @@ window.__ModuleLoader__.load({
               h(StatusChip, { meta: connectivityMeta(server, tunnels[server.id], entry) }),
               h(StatusChip, { meta: modelMeta(server, entry) }),
               h('button', {
+                style: styles.button,
+                disabled: busyId !== '',
+                onClick: () => setModelEditorId(server.id),
+              }, t('modelNameButton')),
+              h('button', {
                 style: styles.primaryButton,
                 disabled: busyId !== '',
                 onClick: () => connectSaved(server),
@@ -1372,6 +1715,18 @@ window.__ModuleLoader__.load({
         error !== '' ? h(Notice, { kind: 'error' }, error) : null,
         message !== '' ? h(Notice, { kind: 'ok' }, message) : null,
         page === 'status' ? statusPage() : page === 'existing' ? existingPage() : newPage(),
+        modelEditorId !== '' && servers.some(server => server.id === modelEditorId)
+          ? h(ModelNameDialog, {
+            servers,
+            server: servers.find(server => server.id === modelEditorId),
+            onClose: () => setModelEditorId(''),
+            onSaved: async (outcome) => {
+              setModelEditorId('')
+              await refresh()
+              notifySaved({ warnings: outcome.warnings }, outcome.text)
+            },
+          })
+          : null,
         h('p', { style: { ...styles.hint, marginTop: 8 } }, t('footer')))
     }
 
@@ -1546,6 +1901,16 @@ window.__ModuleLoader__.load({
       '#6366f1', // indigo
     ]
 
+    // The ✓ inside a checked legend dot is drawn on the series colour; white on
+    // lime/amber would vanish, so pick the ink per swatch.
+    function gpuCheckInk(hex) {
+      const value = parseInt(hex.slice(1), 16)
+      const r = (value >> 16) & 255
+      const g = (value >> 8) & 255
+      const b = value & 255
+      return (r * 299 + g * 587 + b * 114) / 1000 > 150 ? '#111827' : '#ffffff'
+    }
+
     const GPU_STATE_META = {
       idle: { key: 'gpuIdle', color: GPU_COLORS.idle },
       busy: { key: 'gpuBusy', color: GPU_COLORS.busy },
@@ -1599,8 +1964,38 @@ window.__ModuleLoader__.load({
       historyHead: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' },
       historyTitle: { fontSize: 13, fontWeight: 600, color: GPU_COLORS.text },
       legend: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px 12px', fontSize: 11, color: GPU_COLORS.secondary },
-      legendItem: { display: 'flex', alignItems: 'center', gap: 4 },
-      legendSwatch: { display: 'inline-block', width: 14, height: 3, borderRadius: 2 },
+      // Each legend entry is the chart's line switch: a round check button
+      // (filled + ✓ when the line is drawn, hollow grey when hidden).
+      legendItem: {
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 5,
+        padding: '1px 2px',
+        border: 'none',
+        background: 'transparent',
+        font: 'inherit',
+        fontSize: 11,
+        color: GPU_COLORS.secondary,
+        cursor: 'pointer',
+        borderRadius: 6,
+        lineHeight: 1.4,
+      },
+      legendDot: {
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        width: 14,
+        height: 14,
+        borderRadius: '50%',
+        boxSizing: 'border-box',
+        border: '2px solid ' + GPU_COLORS.stale,
+        background: 'transparent',
+        color: '#fff',
+        fontSize: 9,
+        fontWeight: 700,
+        lineHeight: 1,
+        flex: '0 0 auto',
+      },
       windowBtn: {
         fontSize: 11,
         padding: '2px 8px',
@@ -1810,11 +2205,20 @@ window.__ModuleLoader__.load({
      * drawing one line per GPU, fed by
      * GET /gpu-history?window=<10m|30m|1h|2h> polled every 30 s (the
      * /gpu-state poll stays lean at 5 s).
+     *
+     * The legend doubles as the line picker: every route carries a round check
+     * button, and only the checked routes are drawn. Idle GPUs all sit at 0 %,
+     * so without this the last line of the stack hides the others.
      */
     function GpuHistoryPanel(props) {
       const [windowKey, setWindowKey] = React.useState('30m')
       const [data, setData] = React.useState(null)
       const [now, setNow] = React.useState(Date.now())
+      // Keys the user unchecked. Storing the unchecked ones (instead of the
+      // checked ones) keeps every route visible by default, and a route that
+      // appears later shows up without touching the selection.
+      const [unchecked, setUnchecked] = React.useState({})
+
 
       React.useEffect(() => {
         let alive = true
@@ -1856,7 +2260,8 @@ window.__ModuleLoader__.load({
         color: GPU_SERIES_COLORS[i % GPU_SERIES_COLORS.length],
         points: (data && data[m.key]) || [],
       }))
-      const usable = series.filter((s) => s.points.length >= 2)
+      const usable = series.filter((s) => !unchecked[s.key] && s.points.length >= 2)
+      const withData = series.filter((s) => s.points.length >= 2)
 
       const chartCard = (title, field) => h('div', { style: gpuStyles.chartCard },
         h('div', { style: gpuStyles.chartTitle }, title),
@@ -1873,13 +2278,69 @@ window.__ModuleLoader__.load({
               style: { ...gpuStyles.windowBtn, ...(windowKey === k ? gpuStyles.windowBtnActive : {}) },
             }, k)))),
         h('div', { style: gpuStyles.legend },
-          series.map((s) => h('span', { key: s.key, style: gpuStyles.legendItem },
-            h('span', { style: { ...gpuStyles.legendSwatch, background: s.color } }), s.label))),
-        usable.length > 0
-          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
-              chartCard(t('gpuUtilChart'), 'u'),
-              chartCard(t('gpuVramChart'), 'v'))
-          : h('div', { style: { ...gpuStyles.note, padding: '8px 0' } }, t('gpuHistoryEmpty')))
+          series.map((s) => {
+            const isChecked = !unchecked[s.key]
+            return h('button', {
+              key: s.key,
+              type: 'button',
+              'aria-pressed': isChecked,
+              'aria-label': t('gpuLegendToggle') + ' — ' + s.label,
+              title: t('gpuLegendToggle'),
+              onClick: () => setUnchecked((prev) => {
+                const next = { ...prev }
+                if (isChecked) next[s.key] = true
+                else delete next[s.key]
+                return next
+              }),
+              style: { ...gpuStyles.legendItem, opacity: isChecked ? 1 : 0.55 },
+            },
+              h('span', {
+                'aria-hidden': true,
+                style: {
+                  ...gpuStyles.legendDot,
+                  background: isChecked ? s.color : 'transparent',
+                  borderColor: isChecked ? s.color : GPU_COLORS.stale,
+                  color: gpuCheckInk(s.color),
+                },
+              }, isChecked ? '✓' : ''),
+              s.label)
+          })),
+        withData.length === 0
+          ? h('div', { style: { ...gpuStyles.note, padding: '8px 0' } }, t('gpuHistoryEmpty'))
+          : usable.length === 0
+            ? h('div', { style: { ...gpuStyles.note, padding: '8px 0' } }, t('gpuHistoryNone'))
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+                chartCard(t('gpuUtilChart'), 'u'),
+                chartCard(t('gpuVramChart'), 'v')))
+    }
+
+    /**
+     * Direct (HTTP) servers render their probe cards below the GPU history.
+     * The GPU snapshot only covers SSH routes, so the direct list comes from
+     * /state (id + display name) while each card polls its own history.
+     */
+    function DirectResponsePanel({ visible = true }) {
+      const [servers, setServers] = React.useState([])
+
+      React.useEffect(() => {
+        if (!visible) return undefined
+        let alive = true
+        const load = () => fetch(API + '/state')
+          .then((response) => response.json().catch(() => null))
+          .then((payload) => {
+            if (!alive || !payload || payload.ok !== true || !Array.isArray(payload.servers)) return
+            setServers(payload.servers.filter((server) => server && server.connection === 'direct'))
+          })
+          .catch(() => {})
+        load()
+        const timer = setInterval(load, RESPONSE_POLL_MS)
+        return () => { alive = false; clearInterval(timer) }
+      }, [visible])
+
+      if (servers.length === 0) return null
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+        servers.map((server) => h('div', { key: server.id, style: gpuStyles.chartCard },
+          h(DirectResponseSection, { server, visible }))))
     }
 
     function GpuDashboard(props) {
@@ -1958,6 +2419,7 @@ window.__ModuleLoader__.load({
           ? h('div', { style: gpuStyles.updated },
               t('gpuUpdated') + ' ' + (function () { try { return new Date(snap.ts).toLocaleTimeString() } catch { return '' } })())
           : null,
+        h(DirectResponsePanel, { visible }),
         h('div', { style: gpuStyles.footer }, t('gpuFooter')))
     }
 

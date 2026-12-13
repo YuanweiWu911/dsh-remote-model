@@ -29,6 +29,13 @@
     本机监听 `127.0.0.1:0` 随机端口，模型请求走 `http://127.0.0.1:<端口>/v1`。断线后每 4 秒自动重连。
   - `direct`：直接请求 `Base URL`（例如 `http://192.168.1.124:8001/v1`），适合已经暴露 HTTP 端口的服务器。
 - 「测试连接」会真的读一次 `/v1/models`，把远端可用模型列出来，并显示耗时。
+- HTTP 直连响应探测（0.4.5；0.4.6 移入侧栏「远程监控」）：`direct` 服务器没有 SSH，拿不到 GPU/显存，
+  于是每 60 秒发一次真实的 `max_tokens: 1` 流式请求，用两个用户能感知的延迟当负载代理——**首字节**
+  （端点准入/排队）与**总耗时**（准入 + prefill + 1 token）。429/503 记为「端点繁忙」，超时记为失败；
+  侧栏「远程监控」页在「显存占用」曲线下方为每台 `direct` 服务器画一张响应探测卡片：首字节/总耗时
+  趋势（10m/30m/1h/2h 窗口）+「探测一次」按钮。成本约每分钟 1 个输出 token；
+  `responseProbeIntervalMs: 0` 可关掉后台采样。`/v1/models` 的耗时不算负载信号（列表接口太廉价，
+  网关也可能缓存）。
 - 状态显示（0.1.0+9）：三个关键状态在面板上一眼可见
   - **连接标识**：卡片标题旁等宽 chip，SSH 显示 `用户名@远程IP`（如 `user@192.168.1.124`），
     direct 显示端点 host（如 `192.168.1.124:8001`）。
@@ -51,7 +58,7 @@
   5 秒采样、最多保留 2 小时）。宿主每 5 秒对每台服务器开一条 SSH 连接（ssh2 密码登录）执行
   单条复合命令，一次采集 nvidia-smi GPU 表、compute-apps、llama-server 进程（--port 参数）
   与各端点 /slots，端口 → PID → GPU UUID → 显卡自动映射。新增 API：`GET /gpu-state`、
-  `GET /gpu-history?window=<10m|30m|1h|2h>`、`POST /gpu-refresh`。0.3.2 起 SSH 连接按主机复用（keepalive），并新增灰灯「采样异常」：它表示本次 SSH 采样失败（如握手超时），不代表 GPU 硬件故障，不再误报红灯。0.4.3 前的未发布版起服务器清单不再硬编码，而是从 servers.json 的 `ssh` 连接服务器动态派生：按 SSH 主机聚合其远端端口，SSH 改用每台服务器自己的 sshUser/sshPort 及保存的密码——新增任意远端模型（如 124:8004 的 qwen4-gguf）重启后即自动监控；`direct` 连接与禁用服务器不纳入监控。0.4.3 起显示名归属**端口**而非主机（同一台 124 上 qwen38:8001 与 qwen4:8004 各有各的名字，不再互相串），且一个服务跨多张卡时**每张卡各一张卡片、各一条曲线**（历史 key 带 GPU 序号），副标题按当前快照显示「N 路模型（模型名）」。部署这些改动需重启 DSH 生效；前端刷新页面即可。
+  `GET /gpu-history?window=<10m|30m|1h|2h>`、`POST /gpu-refresh`。0.3.2 起 SSH 连接按主机复用（keepalive），并新增灰灯「采样异常」：它表示本次 SSH 采样失败（如握手超时），不代表 GPU 硬件故障，不再误报红灯。0.4.3 前的未发布版起服务器清单不再硬编码，而是从 servers.json 的 `ssh` 连接服务器动态派生：按 SSH 主机聚合其远端端口，SSH 改用每台服务器自己的 sshUser/sshPort 及保存的密码——新增任意远端模型（如 124:8004 的 qwen4-gguf）重启后即自动监控；`direct` 连接与禁用服务器不纳入监控。0.4.3 起显示名归属**端口**而非主机（同一台 124 上 qwen38:8001 与 qwen4:8004 各有各的名字，不再互相串），且一个服务跨多张卡时**每张卡各一张卡片、各一条曲线**（历史 key 带 GPU 序号），副标题按当前快照显示「N 路模型（模型名）」。部署这些改动需重启 DSH 生效；前端刷新页面即可。0.4.6 起「响应探测」也从设置页移到本页：在「显存占用」曲线下方，每台 `direct` 服务器一张卡片（首字节/总耗时趋势、10m/30m/1h/2h 窗口、「探测一次」），页签隐藏时不轮询。
 - 「远程监控」快捷按钮（0.4.3）：对话栏（composer）顶部右上新增一个与右侧边栏「远程监控」
   徽标同款的 GPU 图标按钮（`conversation.composer.dock` 槽位），点击即调用 dsh-better-sidebar
   打开/聚焦右侧边栏的「远程监控」页，省去手动展开侧栏再切页签。未安装 dsh-better-sidebar 时按钮不可用。
@@ -134,10 +141,16 @@ cd ~/.dsh/profiles/desktop && pnpm add "link:D:/path/to/dsh-remote-model"
    - **连接方式**：`ssh` 或 `direct`。
    - ssh：主机（IP）、端口（22）、用户名、密码；远端模型端口（vLLM 一般 8001）。
    - direct：Base URL，例如 `http://192.168.1.124:8001/v1`。
-   - 模型：无需填写——保存时自动读取端点 `/v1/models` 并接入全部模型；确需裁剪时保存后编辑 `servers.json` 的 `models` 数组。
-3. 点「测试连接」——成功会列出远端 `/v1/models` 返回的 id 与耗时；测试本身不保存。
+   - 模型：一般无需填写——留空时保存会自动读取端点 `/v1/models` 并接入全部模型。若目标模型不在
+     该列表里（有的网关/中转每次只随机返回一个模型，例如 NTSC tcluster），在 direct 模式下的
+     「模型名称（可选）」里手填模型 ID（如 `DeepSeek-V4-Flash-0731`）：保存后只保留这一个模型并
+     **锁定** ID，此后的后台探测与「同步模型名」都不会改写它，状态页也不会再因列表轮换报
+     「模型 ID 与远端不一致」。
+3. 点「测试连接」——留空模型名称时只读一次 `/v1/models`，列出远端 id 与耗时；填了模型名称时会
+   再真发一次极小的 `/v1/messages` 调用，同时验证 Key、模型名与协议（测试本身不保存）。
 4. 点「保存并启用」。之后在 DSH 模型选择器里选该服务器显示名下的模型即可对话；
-   已保存的服务器在「已有模型」页签里，点每行的「连接」可随时重新建隧道并探测。
+   已保存的服务器在「已有模型」页签里，点每行的「连接」可随时重新建隧道并探测；点「模型名称…」
+   可给已保存的服务器改一次模型 ID 并锁定（同样只保留该模型）。
 
 密码输入框只写不读：接口不会回传明文。新界面里密码只在添加时填写一次；要改密码或删除，
 在「已有模型」页签删除后重新添加（删除不会清理 `~/.dsh-remote-model` 里的历史记录）。
@@ -192,9 +205,11 @@ index.js   host 半：HTTP 路由 + 服务器存储 + ssh2 隧道 + 每服务器
 | POST | `/dsh-remote-model/api/models/sync` | `{id, apply?}` 按远端 `/v1/models` 改写该服务器的模型 id 与上下文长度（显示名派生，无需保留）；`apply:false` 只预演，未探测成功返回 409 |
 | POST | `/dsh-remote-model/api/rename` | 旧接口：`{id, label?, models?}` 改写存储的 label（展示名始终自动生成，界面不再调用）；未知 id 返回 404 |
 | POST | `/dsh-remote-model/api/password` | `{id, password}` 写入；`password: ""` 删除 |
-| POST | `/dsh-remote-model/api/test` | `{server, password?}` 真连一次并读 `/v1/models` |
+| POST | `/dsh-remote-model/api/test` | `{server, password?}` 真连一次并读 `/v1/models`；若该服务器有锁定模型，再发一次极小 `/v1/messages` 验证它真的可调用 |
 | POST | `/dsh-remote-model/api/tunnel` | `{id, action:"connect"\|"close"}` |
 | POST | `/dsh-remote-model/api/probe` | `{id?}` 立即重新探测单台/全部服务器 |
+| GET | `/dsh-remote-model/api/response-history` | `?window=<10m\|30m\|1h\|2h>` 每次真请求探测的历史点：每台 `direct` 服务器 `{id, label, points:[{t, ttft, ms, ok, status, error?}]}`（窗口非法时按 30m 处理，响应回显实际窗口） |
+| POST | `/dsh-remote-model/api/response-probe` | `{id}` 立刻发一次 `max_tokens: 1` 的流式真请求并记入历史；非 `direct` 服务器返回 400，未知 id 返回 404 |
 | GET | `/dsh-remote-model/api/diag` | 构建号与 DSH 服务可见性，排查用 |
 | POST | `/dsh-remote-model/api/client-log` | 浏览器端注册阶段上报（排查客户端不加载） |
 | GET | `/dsh-remote-model/api/history` | 成功连接历史（不含凭据） |
@@ -207,9 +222,11 @@ node test/smoke.mjs    # 直连模式全链路：保存→/test（provider 元�
 node test/tunnel.mjs   # 进程内 ssh2 服务器：错误密码被拒、隧道转发、流式输出、断开重连
 node test/reload.mjs   # 热重载：重复注册路由不炸、失效 context 下保存仍可用
 node test/health.mjs   # 健康探测引擎：上线/离线翻转、强制探测、无密码 SSH 的干净错误
-node test/client.mjs   # 客户端 bundle：三页签切换、状态页只读、连接/探测、显示名自动生成（无重命名入口）、新增模型测试与保存、右侧栏紧凑状态与可用模型
+node test/client.mjs   # 客户端 bundle：三页签切换、状态页只读、连接/探测、显示名自动生成（无重命名入口）、新增模型测试与保存、右侧栏紧凑状态与可用模型、direct 响应探测曲线与 429 文案
+node test/response-probe.mjs  # 响应探测：流式首字节/总耗时分段、429 记为繁忙、SSH 服务器 400、窗口过滤与非法窗口降级
 node test/boot.mjs     # 重启后加载 history.json；服务器已删除时的可读错误
 node test/naming.mjs   # 模型名一致性：空/重复 id 校验、model-1 自动改名、多模型歧义与一键同步、404 文案、重名 label 提醒
+node test/pinned.mjs   # 锁定模型名：轮换端点上不被改名、同步不改写、/test 真调用 /v1/messages、自动模式不受影响
 ```
 
 ## 排障
