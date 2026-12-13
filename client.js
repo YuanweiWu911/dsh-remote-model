@@ -221,7 +221,6 @@ window.__ModuleLoader__.load({
         gpuFooter: '每 5 秒通过 SSH 采集 nvidia-smi 与 llama.cpp /slots；灰灯 = 本次采样失败（SSH 握手超时等），不代表 GPU 故障。',
         gpuHistory: '负载历史',
         gpuUtilChart: 'GPU 利用率',
-        gpuVramChart: '显存占用',
         gpuHistoryEmpty: '历史数据积累中…（5 秒采样，最多保留 2 小时）',
         gpuHistoryNone: '没有勾选的条目：点击上方圆点勾选要显示的 GPU 曲线',
         gpuLegendToggle: '点击勾选/取消此曲线',
@@ -420,7 +419,6 @@ window.__ModuleLoader__.load({
         gpuFooter: 'Polls nvidia-smi and llama.cpp /slots over SSH every 5 s. Grey = this sample failed (e.g. SSH handshake timeout), not a GPU fault.',
         gpuHistory: 'Load history',
         gpuUtilChart: 'GPU util',
-        gpuVramChart: 'VRAM usage',
         gpuHistoryEmpty: 'accumulating history… (5 s samples, up to 2 h kept)',
         gpuHistoryNone: 'no entries checked: click the dots above to show a GPU line',
         gpuLegendToggle: 'check or uncheck this line',
@@ -2310,8 +2308,7 @@ window.__ModuleLoader__.load({
           : usable.length === 0
             ? h('div', { style: { ...gpuStyles.note, padding: '8px 0' } }, t('gpuHistoryNone'))
             : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
-                chartCard(t('gpuUtilChart'), 'u'),
-                chartCard(t('gpuVramChart'), 'v')))
+                chartCard(t('gpuUtilChart'), 'u')))
     }
 
     /**

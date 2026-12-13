@@ -1,22 +1,25 @@
 # Changelog — dsh-remote-model
 
-## 0.4.6 — 「响应探测」从设置页状态卡片移到侧栏「远程监控」页（显存曲线下方）
+## 0.4.6 — 「响应探测」从设置页状态卡片移到侧栏「远程监控」页（负载历史下方）
 
 用户需求：HTTP 直连服务器的响应探测曲线原来在设置页的服务器卡片里，查看时要先进设置页；
-希望把它移到右侧边栏的「远程监控」页，和 GPU 负载放在一起，位置在「显存占用」曲线下面。
+希望把它移到右侧边栏的「远程监控」页，和 GPU 负载放在一起。随后用户又要求移除「显存占用」
+历史曲线，只保留「GPU 利用率」与「响应探测」两张图。
 
 - 设置页「状态」页签的服务器卡片不再渲染「响应探测」区块；`direct` 服务器卡片只保留连通性、
   模型可调用性与错误信息。
-- 侧栏「远程监控」页在「负载历史」（GPU 利用率 + 显存占用）下面新增响应探测卡片：每台 `direct`
+- 侧栏「远程监控」页在「负载历史」（GPU 利用率）下面新增响应探测卡片：每台 `direct`
   服务器一张卡片，标题旁标出服务器显示名；首字节（黄）/ 总耗时（蓝）趋势图、10m/30m/1h/2h 窗口
   切换、「探测一次」按钮与「端点繁忙」等文案保持原样。
+- 「负载历史」不再绘制「显存占用」折线图（0.4.6 用户要求删除），只保留 GPU 利用率折线图；
+  每张模型卡片圆环里的显存 GB / 百分比不受影响，`gpuVramChart` 文案键一并移除。
 - 探测卡片跟随侧栏页签的可见性：页签隐藏时不再轮询 `/state` 和 `/response-history`；页签重新
   可见后自动恢复。没有 SSH 服务器、因此没有 GPU 历史时，探测卡片仍然显示。
 - 服务端接口未改动（仍是 `GET /response-history`、`POST /response-probe`）；`direct` 列表改为从
   `GET /state` 取，因为 `/gpu-state` 只覆盖 SSH 服务器。
-- `test/client.mjs`：探测断言改为挂载侧栏页签，新增「探测图在显存图之后」「设置页不再出现探测」
-  「隐藏页签不轮询 `/state`、`/response-history`」「仅有直连服务器时仍显示探测卡片」四组断言；全部测试通过（smoke / client / health /
-  naming / boot / reload / tunnel / gpu-sampling / pinned / response-probe）。
+- `test/client.mjs`：探测断言改为挂载侧栏页签，新增「显存占用图不再渲染」「探测图在利用率图之后」
+  「设置页不再出现探测」「隐藏页签不轮询 `/state`、`/response-history`」「仅有直连服务器时仍显示探测卡片」
+  五组断言；全部测试通过（smoke / client / health / naming / boot / reload / tunnel / gpu-sampling / pinned / response-probe）。
 - 版本号升到 0.4.6：package.json、package-lock.json、index.js（USER_AGENT、BUILD=0.4.6+0）。
   前端刷新页面即可看到；宿主接口未变，无需重启 DSH。
 

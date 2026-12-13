@@ -716,7 +716,7 @@ await check('sidebar tab renders the GPU monitoring dashboard', async () => {
   assert(!text.includes('模型数：'), 'removed server-status list must not render: ' + text.slice(0, 300))
 })
 
-await check('history draws one util chart and one VRAM chart, one line per GPU', async () => {
+await check('history draws one util chart, one line per GPU', async () => {
   instances.clear()
   requests.length = 0
   const chartTree = await mount(React.createElement(Tab, { visible: true }))
@@ -733,17 +733,15 @@ await check('history draws one util chart and one VRAM chart, one line per GPU',
   assert(text.includes('qwen38-gguf / qwen4-gguf'), 'model names not derived: ' + text.slice(0, 300))
   const charts = collectNodes(chartTree, (node) => node.type === 'svg' && typeof node.props['aria-label'] === 'string')
   const util = charts.find((node) => node.props['aria-label'] === 'GPU 利用率')
-  const vram = charts.find((node) => node.props['aria-label'] === '显存占用')
   assert(util, 'GPU util chart missing')
-  assert(vram, 'VRAM chart missing')
+  assert(!charts.find((node) => node.props['aria-label'] === '显存占用'),
+    'the VRAM history chart must be gone: ' + charts.map((node) => node.props['aria-label']).join(','))
   const strokes = (svg) => collectNodes(svg, (node) => node.type === 'path').map((path) => path.props.stroke)
   const sixColors = ['#e11d48', '#f59e0b', '#84cc16', '#10b981', '#06b6d4', '#3b82f6']
   for (const color of sixColors) {
     assert(strokes(util).filter((s) => s === color).length === 1, 'util chart missing line ' + color)
-    assert(strokes(vram).filter((s) => s === color).length === 1, 'VRAM chart missing line ' + color)
   }
   assert(strokes(util).length === 6, 'expected 6 util lines, got ' + strokes(util).length)
-  assert(strokes(vram).length === 6, 'expected 6 VRAM lines, got ' + strokes(vram).length)
   // The 125:8002 util series has a null sample: the line must break into two
   // subpaths instead of drawing across the gap.
   const gapLine = collectNodes(util, (node) => node.type === 'path' && node.props.stroke === '#3b82f6')[0]
@@ -845,7 +843,7 @@ await check('status page no longer renders the response-probe section', async ()
   assert(collectExactClickables(tree, '探测一次').length === 0, 'Settings still offers 探测一次')
 })
 
-await check('sidebar monitoring page renders the response-probe trend below the VRAM chart', async () => {
+await check('sidebar monitoring page renders the response-probe trend below the GPU history', async () => {
   instances.clear()
   requests.length = 0
   tree = await mount(React.createElement(Tab, { visible: true }))
@@ -864,11 +862,11 @@ await check('sidebar monitoring page renders the response-probe trend below the 
   // The 429 sample has no latency: it must show as a red dot, not interrupt a line.
   assert(collectNodes(charts[0], (node) => node.type === 'circle').length === 1,
     'the 429 sample must be exactly one red dot')
-  // The probe block must follow the GPU history block, i.e. sit below the VRAM chart.
+  // The probe block must follow the GPU history block, i.e. sit below the util chart.
   const ordered = collectNodes(tree, () => true)
-  const vram = ordered.findIndex((node) => node.type === 'svg' && node.props['aria-label'] === '显存占用')
+  const util = ordered.findIndex((node) => node.type === 'svg' && node.props['aria-label'] === 'GPU 利用率')
   const probe = ordered.findIndex((node) => node.type === 'svg' && node.props['aria-label'] === '响应延迟')
-  assert(vram >= 0 && probe > vram, 'probe chart must render below the VRAM chart')
+  assert(util >= 0 && probe > util, 'probe chart must render below the GPU util chart')
 })
 
 await check('direct-only deployment still renders the response-probe cards', async () => {
