@@ -1,6 +1,6 @@
 {
   "name": "dsh-remote-model",
-  "version": "0.4.6",
+  "version": "0.4.7",
   "description": "Remote vLLM (Anthropic-compatible) model provider with an in-UI server manager: SSH password tunnels or direct HTTP.",
   "license": "MIT",
   "author": "YuanweiWu911",

@@ -1,5 +1,24 @@
 # Changelog — dsh-remote-model
 
+## 0.4.7 — 区分「按需待命」与「故障」，并修正代理进程场景的 GPU 映射
+
+用户反馈：124:8002 显示「未映射到 GPU + 故障 no slots reported」。实测根因：
+124 上的 8001/8002 由按需加载代理 `llama_on_demand_124.py` 监听；模型未加载时
+代理直接回 `/slots` → `[]`，后端 llama-server 尚未拉起、不占 GPU。插件把空槽位
+当故障，且 `--port` 只匹配到代理进程（不在 nvidia-smi 计算进程表里），于是未映射。
+
+- 主持人每轮额外采集 `/props`（`##P<port>`）；当 `/slots` 为 `[]` 且 `/props`
+  的 `is_sleeping === true` 时状态记为 `standby`（detail `sleeping (on demand)`），
+  不再判为 `fault`；`/props` 未确认休眠时仍保留 `no slots reported` 故障。
+- 端口 → PID 改为保留所有匹配 PID，映射时取并集后与 compute-apps 表中的 GPU 做
+  对应，代理进程与真实后端并存时也能映射到后端所在 GPU。
+- 前端新增 `standby` 状态：中文「待命」、英文「standby」，颜色 `#0ea5e9`，
+  无 GPU 时圆环显示「未加载 / not loaded」；`gpuFooter` 补充 `/props` 与待命说明。
+- `test/gpu-sampling.mjs` 新增两处回归断言：代理 PID 行排在最后时 8002 仍映射
+  GPU1；`/slots=[]` + `/props={"is_sleeping":true}` 的 8005 判为 `standby`。
+- 版本号升到 0.4.7：`package.json`、`package-lock.json`、`index.js`（USER_AGENT、BUILD=0.4.7+0）。
+  宿主代码有改动，需要重载/重启插件（或 DSH）后生效。
+
 ## 0.4.6 — 「响应探测」从设置页状态卡片移到侧栏「远程监控」页（负载历史下方）
 
 用户需求：HTTP 直连服务器的响应探测曲线原来在设置页的服务器卡片里，查看时要先进设置页；

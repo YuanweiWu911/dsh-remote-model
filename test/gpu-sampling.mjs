@@ -41,6 +41,7 @@ await fsp.writeFile(path.join(tmp, 'servers.json'), JSON.stringify({
     mkServer('s1', '192.168.1.124', 8001, 'qwen38-gguf'),
     mkServer('s2', '192.168.1.124', 8002, 'qwen38-gguf'),
     mkServer('s4', '192.168.1.124', 8004, 'qwen4-gguf'),
+    mkServer('s6', '192.168.1.124', 8005, 'qwen38-gguf'),
     mkServer('s3', '192.168.1.125', 8001, 'qwen38-gguf'),
     mkServer('s5', '192.168.1.125', 8002, 'qwen38-gguf'),
   ],
@@ -61,12 +62,19 @@ const canned = [
   ' 1111 /usr/local/bin/llama-server --host 0.0.0.0 --port 8004 -m qwen4.gguf',
   ' 2222 /usr/local/bin/llama-server --host 0.0.0.0 --port 8001 -m qwen38.gguf',
   ' 3333 /usr/local/bin/llama-server --host 0.0.0.0 --port 8002 -m qwen38.gguf',
+  // An on-demand wrapper also carries --port 8002; it is NOT in the
+  // compute-apps table, so the mapping must still pick the backend PID 3333.
+  ' 3330 /usr/bin/python3 -B /home/ywwu/scripts/llama_on_demand.py /home/ywwu/llama.cpp/build/bin/llama-server --port 8002',
   '##S8001',
   '[{"is_processing": false}]',
   '##S8002',
   '[{"is_processing": true}]',
   '##S8004',
   '[{"is_processing": true}]',
+  '##S8005',
+  '[]',
+  '##P8005',
+  '{"is_sleeping": true}',
 ].join('\n')
 
 const gpuExec = async () => ({ ok: true, out: canned })
@@ -112,15 +120,21 @@ const host124 = snapshot.servers.find((s) => s.host === '192.168.1.124')
 const host125 = snapshot.servers.find((s) => s.host === '192.168.1.125')
 assert.ok(host124 && host125, 'both hosts present')
 
-// One entry for 8001, one for 8002, and TWO for the 2-GPU service on 8004.
-assert.equal(host124.models.length, 4, '124 entries: ' + JSON.stringify(host124.models.map((m) => [m.port, m.gpu?.index])))
+// One entry for 8001, one for 8002, one standby 8005, and TWO for the
+// 2-GPU service on 8004.
+assert.equal(host124.models.length, 5, '124 entries: ' + JSON.stringify(host124.models.map((m) => [m.port, m.gpu?.index])))
 const m8001 = host124.models.filter((m) => m.port === 8001)
 const m8002 = host124.models.filter((m) => m.port === 8002)
 const m8004 = host124.models.filter((m) => m.port === 8004)
+const m8005 = host124.models.filter((m) => m.port === 8005)
 assert.equal(m8001.length, 1, '8001 has one entry')
 assert.equal(m8002.length, 1, '8002 has one entry')
+assert.equal(m8005.length, 1, '8005 has one entry')
 assert.equal(m8004.length, 2, '8004 (2-GPU service) has two entries, not one: ' + JSON.stringify(m8004))
 assert.deepEqual(m8004.map((m) => m.gpu.index).sort(), [0, 1], '8004 maps to GPU0 and GPU1')
+assert.equal(m8002[0].gpu && m8002[0].gpu.index, 1, '8002 maps to the backend GPU despite the wrapper PID line')
+assert.equal(m8005[0].state, 'standby', '8005 ([]) with /props is_sleeping=true is standby, not fault')
+assert.equal(m8005[0].gpu, null, 'standby 8005 has no GPU yet')
 
 // Per-port labels: the 8001/8002 cards must NOT carry the qwen4 label of 8004.
 assert.equal(m8001[0].label, 'qwen38-gguf-192.168.1.124-8001')
@@ -130,7 +144,7 @@ assert.equal(host124.models[0].model, 'qwen38-gguf', 'model name comes from its 
 
 const history = await api('/gpu-history?window=10m')
 const seriesOf = (host, port, gpu) => history.series.find((s) => s.host === host && s.port === port && s.gpu === gpu)
-for (const [port, gpu] of [[8001, 0], [8002, 1], [8004, 0], [8004, 1]]) {
+for (const [port, gpu] of [[8001, 0], [8002, 1], [8004, 0], [8004, 1], [8005, null]]) {
   const found = seriesOf('192.168.1.124', port, gpu)
   assert.ok(found, 'history series missing for 124:' + port + ':gpu' + gpu + ' — keys: '
     + history.series.map((s) => s.host + ':' + s.port + ':' + s.gpu).join(', '))

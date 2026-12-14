@@ -34,8 +34,8 @@ export const inject = ['llm', 'webServer']
 
 const ROUTE_PREFIX = '/dsh-remote-model/api'
 const PROVIDER_PREFIX = 'remote-'
-const USER_AGENT = 'dsh-remote-model/0.4.6'
-const BUILD = '0.4.6+0'
+const USER_AGENT = 'dsh-remote-model/0.4.7'
+const BUILD = '0.4.7+0'
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 
 // Thinking level picker → budget_tokens. The wire protocol (vLLM's Anthropic
@@ -2113,6 +2113,10 @@ function gpuRemoteCommand(ports) {
     // The trailing `echo` forces a newline: /slots JSON has none, and without
     // it the next ## marker glues onto the JSON line and breaks parsing.
     parts.push('echo "##S' + p + '"', 'curl -s -m ' + GPU_CURL_TIMEOUT_S + ' http://127.0.0.1:' + p + '/slots 2>/dev/null', 'echo')
+    // /props tells standby apart from a genuinely idle endpoint: an on-demand
+    // wrapper answers /slots with [] while its backend is unloaded, and its
+    // /props reports is_sleeping=true.
+    parts.push('echo "##P' + p + '"', 'curl -s -m ' + GPU_CURL_TIMEOUT_S + ' http://127.0.0.1:' + p + '/props 2>/dev/null', 'echo')
   }
   return parts.join('; ')
 }
@@ -2250,14 +2254,23 @@ function parseGpuSections(out) {
   return sections
 }
 
-/** llama.cpp /slots JSON → { state, detail }. */
-function parseGpuModelStatus(sectionText) {
+/** llama.cpp /slots + /props JSON → { state, detail }. */
+function parseGpuModelStatus(sectionText, propsText) {
   const text = String(sectionText ?? '').trim()
   if (text === '') return { state: 'fault', detail: 'endpoint unreachable' }
   try {
     const data = JSON.parse(text)
     const slots = Array.isArray(data) ? data : []
-    if (slots.length === 0) return { state: 'fault', detail: 'no slots reported' }
+    if (slots.length === 0) {
+      // An empty slot list is normal for an on-demand endpoint whose model is
+      // not loaded yet (e.g. llama_on_demand: /slots -> [], /props ->
+      // {"is_sleeping":true}). That is standby, not a fault. Only report a
+      // fault when /props does not confirm the backend is sleeping.
+      let props = null
+      try { props = JSON.parse(String(propsText ?? '').trim()) } catch { /* no /props on this endpoint */ }
+      if (props && props.is_sleeping === true) return { state: 'standby', detail: 'sleeping (on demand)' }
+      return { state: 'fault', detail: 'no slots reported' }
+    }
     const busy = slots.some((s) => s && s.is_processing === true)
     return { state: busy ? 'busy' : 'idle', detail: busy ? 'processing' : 'ready' }
   } catch {
@@ -2321,19 +2334,30 @@ async function pollGpuServer(server) {
     if (!list.includes(parts[1])) list.push(parts[1])
     pidGpus.set(parts[0], list)
   }
-  // port → pid (from the llama-server --port argument)
-  const portPid = new Map()
+  // port → pids (from the llama-server --port argument). An on-demand wrapper
+  // and its real backend child both carry --port, so keep EVERY match instead
+  // of letting the last one win: only the backend PID is in nvidia-smi's
+  // compute-apps table, and that is the PID whose GPU the card must show.
+  const portPids = new Map()
   for (const line of (sec.PROC ?? '').split('\n')) {
     const m = /^\s*(\d+)\s+(.*)$/.exec(line)
     if (!m) continue
     const pm = /--port[ =](\d+)/.exec(m[2])
-    if (pm) portPid.set(pm[1], m[1])
+    if (!pm) continue
+    const list = portPids.get(pm[1]) ?? []
+    if (!list.includes(m[1])) list.push(m[1])
+    portPids.set(pm[1], list)
   }
 
   for (const p of server.ports) {
-    const status = parseGpuModelStatus(sec['S' + p.port])
-    const pid = portPid.get(String(p.port))
-    const uuids = pid ? (pidGpus.get(pid) ?? []) : []
+    const status = parseGpuModelStatus(sec['S' + p.port], sec['P' + p.port])
+    const pids = portPids.get(String(p.port)) ?? []
+    const uuids = []
+    for (const pid of pids) {
+      for (const uuid of (pidGpus.get(pid) ?? [])) {
+        if (!uuids.includes(uuid)) uuids.push(uuid)
+      }
+    }
     const mapped = uuids.map((uuid) => gpus.find((g) => g.uuid === uuid)).filter(Boolean)
     // One card (and one history line) per GPU the service owns; a port that is
     // not mapped to a GPU still gets a single "no GPU" entry.
