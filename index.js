@@ -1801,13 +1801,33 @@ let ctxRef = null
 /** Root context for publishing display-change events (see refreshProviderDisplay). */
 let eventCtx = null
 
+// Cordis 4.0.0-rc.12 (shipped in DSH 0.2.2-rc.2) removed the `ctx.root`
+// property: the root context is reachable only through the `Context.root`
+// symbol, and reading `ctx.root` on a live context proxy throws
+// `cannot get property "root" without inject`. Plain JavaScript reads the same
+// symbol via Symbol.for('cordis.root'). The property branch keeps plain-object
+// contexts working (the plugin's own tests pass a `{ root: ... }` literal, and
+// older DSH releases only had the property).
+const ROOT_CONTEXT = Symbol.for('cordis.root')
+
+function rootContextOf(ctx) {
+  if (ctx === null || typeof ctx !== 'object') return null
+  const viaSymbol = ctx[ROOT_CONTEXT]
+  if (viaSymbol !== null && viaSymbol !== undefined) return viaSymbol
+  try {
+    return ctx.root ?? ctx
+  } catch {
+    return null
+  }
+}
+
 // Resolved once per apply: a Cordis context proxy throws "inactive context"
 // after its fiber is disposed, while the underlying service object stays
 // usable for the lifetime of the app (the HTTP route outlives the fiber that
 // registered it if a reload happens).
 function serviceOf(ctx, name) {
   try {
-    const root = ctx && typeof ctx === 'object' ? (ctx.root ?? ctx) : null
+    const root = rootContextOf(ctx)
     if (root === null || root === undefined) return null
     const value = root[name]
     return value ?? null
@@ -2940,7 +2960,7 @@ async function handle(req, res) {
 
 export function apply(ctx, config) {
   ctxRef = ctx
-  eventCtx = ctx?.root ?? ctx
+  eventCtx = rootContextOf(ctx) ?? ctx
   // Resolve through the ROOT context: DSH's loader may run `apply` inside a
   // short-lived context that is already inactive by the time a request lands
   // (observed live: "cannot get required service \"llm\" in inactive context"
