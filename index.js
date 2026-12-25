@@ -2314,9 +2314,8 @@ async function pollGpuServer(server) {
   // host, so per-host credentials keep the reuse logic intact.
   const password = server.ports.length > 0 ? await getPassword(server.ports[0].serverId) : ''
   const sshConfig = { username: server.sshUser, port: server.sshPort, password }
-  const portNumbers = server.ports.map((p) => p.port)
   const exec = gpuExecOverride ?? gpuSshExec
-  const r = await exec(server.host, gpuRemoteCommand(portNumbers), sshConfig)
+  const r = await exec(server.host, gpuRemoteCommand(server.ports), sshConfig)
   if (!r.ok) {
     // Sampling failed (handshake / exec / auth). That is a monitoring gap, not
     // a GPU fault: record "stale" so an unreachable monitor never paints the

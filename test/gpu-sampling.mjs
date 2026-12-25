@@ -94,8 +94,10 @@ const canned = [
   '{"is_sleeping": false, "model_alias": "glimmer-gsq-rco-iq3_s"}',
 ].join('\n')
 
+const cmds = []
 let lastCmd = null
 const gpuExec = async (_host, cmd) => {
+  cmds.push(cmd)
   lastCmd = cmd
   return { ok: true, out: canned }
 }
@@ -187,6 +189,16 @@ assert.ok(s8008 && s8008.points.length > 0, 'history series for 125:8008:gpu2 (s
 assert.ok(lastCmd, 'sampling command captured')
 assert.ok(lastCmd.includes('ps -ww -eo pid,ppid,args'), 'PROC section uses the full process tree: ' + lastCmd)
 assert.ok(lastCmd.includes('x-api-key: local'), 'curl sends the x-api-key header: ' + lastCmd)
+// The command must interpolate REAL ports — a regression to number-only
+// port lists produced `##Sundefined` / `http://127.0.0.1:undefined/slots`
+// and silently broke every /slots and /props section.
+for (const cmd of cmds) {
+  assert.ok(!cmd.includes('undefined'), 'no undefined interpolation in sampling command: ' + cmd)
+}
+assert.ok(cmds.some((c) => c.includes('##S8008') && c.includes('http://127.0.0.1:8008/slots')),
+  'a command probes 8008 with its real section marker and URL: ' + cmds.join(' | '))
+assert.ok(cmds.some((c) => c.includes('##S8001') && c.includes('http://127.0.0.1:8001/slots')),
+  'a command probes 8001 with its real section marker and URL: ' + cmds.join(' | '))
 
 server.close()
 for (const cleanup of disposers.reverse()) {
