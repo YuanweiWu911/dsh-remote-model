@@ -1,5 +1,32 @@
 # Changelog — dsh-remote-model
 
+## 0.4.8 — 识别 strata Python 服务拉起的模型：进程树 GPU 映射 + 端点鉴权
+
+用户反馈（124:8008 glimmer-gsq-rco-iq3_s）：GPU 显示「未映射到 GPU + 故障 no
+slots reported」。实测根因：8008 由 strata 的 Python 包装进程
+`strata.py serve --profile ... --host 0.0.0.0 --port 8008` 监听，真正占 GPU 的
+是它的子进程 `strata-glimmer --serve --model ... --vision-mode gpu`（不带
+`--port` 参数，且不在 `grep llama-server` 结果里）；同时 strata 的 `/slots`、
+`/props` 未带 API key 时返回 `authentication_error`。
+
+- `##PROC` 采样从 `ps -eo pid,args | grep llama-server` 改为
+  `ps -ww -eo pid,ppid,args`（完整进程树）；端口 → PID 改为：先找所有
+  `--port <port>` 种子进程，再递归收集其全部后代，与 nvidia-smi
+  compute-apps 表做 GPU 映射。llama-server / llama_on_demand 场景行为不变。
+- 每轮 `/slots`、`/props` 的 curl 带上 `x-api-key` 头（取服务器配置的
+  `apiKey`，缺省 `local`，与模型连接所用 key 一致）；llama.cpp / vLLM 会忽略
+  该头，strata 等要求鉴权的端点因此可以正常报告槽位。
+- `/slots` 返回错误对象（如 strata 的 `authentication_error`）时，状态 detail
+  明确为 `endpoint rejected API key` / `endpoint error: <type>`，不再误报
+  `no slots reported`。
+- `test/gpu-sampling.mjs`：canned 输出改为 pid,ppid,args 三列；新增
+  125:8008 strata 场景（serve 包装进程 + 无 --port 的 strata-glimmer 子进程占
+  GPU2），断言 8008 映射到 GPU2 且状态 idle；断言采样命令包含
+  `ps -ww -eo pid,ppid,args` 与 `x-api-key: local` 头。
+- 版本号升到 0.4.8：`package.json`、`package-lock.json`、`index.js`
+  （USER_AGENT、BUILD=0.4.8+0）。宿主代码有改动，需要重载/重启插件（或 DSH）
+  后生效。
+
 ## 0.4.7 — 区分「按需待命」与「故障」，并修正代理进程场景的 GPU 映射
 
 用户反馈：124:8002 显示「未映射到 GPU + 故障 no slots reported」。实测根因：

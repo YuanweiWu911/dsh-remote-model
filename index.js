@@ -34,8 +34,8 @@ export const inject = ['llm', 'webServer']
 
 const ROUTE_PREFIX = '/dsh-remote-model/api'
 const PROVIDER_PREFIX = 'remote-'
-const USER_AGENT = 'dsh-remote-model/0.4.7'
-const BUILD = '0.4.7+0'
+const USER_AGENT = 'dsh-remote-model/0.4.8'
+const BUILD = '0.4.8+0'
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 
 // Thinking level picker → budget_tokens. The wire protocol (vLLM's Anthropic
@@ -1989,7 +1989,10 @@ function deriveGpuServers() {
     const port = server.remotePort
     if (!(port in entry.ports)) {
       const label = portLabel(server)
-      entry.ports[port] = { port, model: firstModelName(server), label, serverId: server.id }
+      // The GPU sampler curls this host's endpoints directly; endpoints that
+      // require auth (e.g. strata) reject unauthenticated /slots + /props.
+      // Reuse the same key the model connection sends (default 'local').
+      entry.ports[port] = { port, model: firstModelName(server), label, serverId: server.id, apiKey: server.apiKey || 'local' }
       if (entry.label === null) entry.label = label
     }
   }
@@ -2098,6 +2101,11 @@ async function saveGpuHistory() {
   }
 }
 
+/** Quote a value for safe embedding in a single-quoted shell string. */
+function shq(value) {
+  return "'" + String(value).replace(/'/g, "'\\''") + "'"
+}
+
 function gpuRemoteCommand(ports) {
   // NOTE: the ## markers must be quoted — an unquoted # starts a bash comment
   // and swallows the rest of the line.
@@ -2107,16 +2115,25 @@ function gpuRemoteCommand(ports) {
     'echo "##APP"',
     'nvidia-smi --query-compute-apps=pid,gpu_uuid,used_memory --format=csv,noheader 2>&1',
     'echo "##PROC"',
-    'ps -eo pid,args | grep llama-server | grep -v grep',
+    // Full process tree (pid, ppid, args), not just llama-server: the GPU
+    // process is often a CHILD of the process that owns --port (strata.py
+    // serve -> strata-glimmer, llama_on_demand -> llama-server), so the
+    // sampler walks descendants below. -ww keeps long args on one line.
+    'ps -ww -eo pid,ppid,args',
   ]
   for (const p of ports) {
     // The trailing `echo` forces a newline: /slots JSON has none, and without
     // it the next ## marker glues onto the JSON line and breaks parsing.
-    parts.push('echo "##S' + p + '"', 'curl -s -m ' + GPU_CURL_TIMEOUT_S + ' http://127.0.0.1:' + p + '/slots 2>/dev/null', 'echo')
+    // The x-api-key header (same default 'local' as the model connection)
+    // lets endpoints that require auth (e.g. strata) answer /slots + /props;
+    // llama.cpp and vLLM ignore the header.
+    const key = p.apiKey || 'local'
+    const auth = '-H ' + shq('x-api-key: ' + key)
+    parts.push('echo "##S' + p.port + '"', 'curl -s -m ' + GPU_CURL_TIMEOUT_S + ' ' + auth + ' http://127.0.0.1:' + p.port + '/slots 2>/dev/null', 'echo')
     // /props tells standby apart from a genuinely idle endpoint: an on-demand
     // wrapper answers /slots with [] while its backend is unloaded, and its
     // /props reports is_sleeping=true.
-    parts.push('echo "##P' + p + '"', 'curl -s -m ' + GPU_CURL_TIMEOUT_S + ' http://127.0.0.1:' + p + '/props 2>/dev/null', 'echo')
+    parts.push('echo "##P' + p.port + '"', 'curl -s -m ' + GPU_CURL_TIMEOUT_S + ' ' + auth + ' http://127.0.0.1:' + p.port + '/props 2>/dev/null', 'echo')
   }
   return parts.join('; ')
 }
@@ -2254,12 +2271,19 @@ function parseGpuSections(out) {
   return sections
 }
 
-/** llama.cpp /slots + /props JSON → { state, detail }. */
+/** llama.cpp / strata /slots + /props JSON → { state, detail }. */
 function parseGpuModelStatus(sectionText, propsText) {
   const text = String(sectionText ?? '').trim()
   if (text === '') return { state: 'fault', detail: 'endpoint unreachable' }
   try {
     const data = JSON.parse(text)
+    if (data && typeof data === 'object' && !Array.isArray(data) && data.error) {
+      // The endpoint answered with an error object (e.g. strata:
+      // {"error":{"type":"authentication_error","message":"..."}}).
+      const type = String(data.error.type ?? data.error.message ?? 'unknown')
+      if (/auth|api key/i.test(type)) return { state: 'fault', detail: 'endpoint rejected API key' }
+      return { state: 'fault', detail: 'endpoint error: ' + type.slice(0, 80) }
+    }
     const slots = Array.isArray(data) ? data : []
     if (slots.length === 0) {
       // An empty slot list is normal for an on-demand endpoint whose model is
@@ -2334,24 +2358,43 @@ async function pollGpuServer(server) {
     if (!list.includes(parts[1])) list.push(parts[1])
     pidGpus.set(parts[0], list)
   }
-  // port → pids (from the llama-server --port argument). An on-demand wrapper
-  // and its real backend child both carry --port, so keep EVERY match instead
-  // of letting the last one win: only the backend PID is in nvidia-smi's
-  // compute-apps table, and that is the PID whose GPU the card must show.
-  const portPids = new Map()
+  // port → pids. ##PROC is the full process tree (pid, ppid, args). The seed
+  // PIDs for a port are the processes whose args carry `--port <port>`; the
+  // GPU process is often a DESCENDANT of the seed that never carries --port
+  // itself (strata.py serve -> strata-glimmer, llama_on_demand ->
+  // llama-server), so collect every descendant. Keep EVERY seed match too:
+  // when wrapper and backend both carry --port, only the backend PID is in
+  // nvidia-smi's compute-apps table, and that is the PID whose GPU the card
+  // must show.
+  const procs = new Map() // pid -> { ppid, args }
   for (const line of (sec.PROC ?? '').split('\n')) {
-    const m = /^\s*(\d+)\s+(.*)$/.exec(line)
+    const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line)
     if (!m) continue
-    const pm = /--port[ =](\d+)/.exec(m[2])
+    procs.set(m[1], { ppid: m[2], args: m[3] })
+  }
+  const childrenOf = new Map() // ppid -> [pid]
+  for (const [pid, info] of procs) {
+    const list = childrenOf.get(info.ppid) ?? []
+    list.push(pid)
+    childrenOf.set(info.ppid, list)
+  }
+  const portPids = new Map() // port -> Set<pid>
+  for (const [pid, info] of procs) {
+    const pm = /--port[ =](\d+)/.exec(info.args)
     if (!pm) continue
-    const list = portPids.get(pm[1]) ?? []
-    if (!list.includes(m[1])) list.push(m[1])
-    portPids.set(pm[1], list)
+    const acc = portPids.get(pm[1]) ?? new Set()
+    const walk = (p) => {
+      if (acc.has(p)) return
+      acc.add(p)
+      for (const child of childrenOf.get(p) ?? []) walk(child)
+    }
+    walk(pid)
+    portPids.set(pm[1], acc)
   }
 
   for (const p of server.ports) {
     const status = parseGpuModelStatus(sec['S' + p.port], sec['P' + p.port])
-    const pids = portPids.get(String(p.port)) ?? []
+    const pids = [...(portPids.get(String(p.port)) ?? [])]
     const uuids = []
     for (const pid of pids) {
       for (const uuid of (pidGpus.get(pid) ?? [])) {
